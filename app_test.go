@@ -1,0 +1,939 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"superter/internal/filelink"
+	"superter/internal/gitinfo"
+	"superter/internal/history"
+	"superter/internal/pane"
+	"superter/internal/pty"
+	"superter/internal/state"
+)
+
+func newReadyApp(t *testing.T, st state.State, hist *history.Store) (*App, string) {
+	t.Helper()
+	ready := make(chan struct{})
+	close(ready)
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	return &App{
+		ready:     ready,
+		statePath: statePath,
+		st:        st,
+		hist:      hist,
+	}, statePath
+}
+
+type fakeAppSession struct {
+	exitCh chan struct{}
+	once   sync.Once
+}
+
+func newFakeAppSession() *fakeAppSession {
+	return &fakeAppSession{exitCh: make(chan struct{})}
+}
+
+func (s *fakeAppSession) Read([]byte) (int, error) {
+	<-s.exitCh
+	return 0, io.EOF
+}
+func (s *fakeAppSession) Write(p []byte) (int, error) { return len(p), nil }
+func (s *fakeAppSession) Resize(int, int) error       { return nil }
+func (s *fakeAppSession) PID() int                    { return 1 }
+func (s *fakeAppSession) Wait() (int, error) {
+	<-s.exitCh
+	return 0, nil
+}
+func (s *fakeAppSession) Close() error {
+	s.once.Do(func() { close(s.exitCh) })
+	return nil
+}
+
+func TestValidateDir(t *testing.T) {
+	app, _ := newReadyApp(t, state.State{}, nil)
+	tmp := t.TempDir()
+
+	validDir := filepath.Join(tmp, "workspace")
+	if err := os.Mkdir(validDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(tmp, "note.txt")
+	if err := os.WriteFile(filePath, []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	missingPath := filepath.Join(tmp, "missing")
+
+	for _, raw := range []string{"", "   \t\n ", `""`, `  "  "  `} {
+		if got, err := app.ValidateDir(raw); err == nil || got != "" {
+			t.Errorf("ValidateDir(%q) = (%q, %v), want empty path and error", raw, got, err)
+		}
+	}
+
+	if got, err := app.ValidateDir(missingPath); err == nil || got != "" {
+		t.Fatalf("ValidateDir(missing) = (%q, %v), want error", got, err)
+	}
+
+	if got, err := app.ValidateDir(filePath); err == nil || got != "" {
+		t.Fatalf("ValidateDir(file) = (%q, %v), want error", got, err)
+	}
+
+	padded := `  "` + validDir + `/"  `
+	got, err := app.ValidateDir(padded)
+	if err != nil {
+		t.Fatalf("ValidateDir(%q) unexpected error: %v", padded, err)
+	}
+	if got != validDir {
+		t.Fatalf("ValidateDir(%q) = %q, want %q", padded, got, validDir)
+	}
+}
+
+func TestSeedRecentDirsFromLegacyStateAndHistory(t *testing.T) {
+	tmp := t.TempDir()
+	dirA := filepath.Join(tmp, "dirA")
+	dirB := filepath.Join(tmp, "dirB")
+	dirC := filepath.Join(tmp, "dirC")
+
+	hist, err := history.Open(filepath.Join(tmp, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	if err := hist.Upsert(history.Record{
+		Key:      "c-a",
+		ConvID:   "c-a",
+		Dir:      dirA + "/",
+		ClosedAt: base.Add(3 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hist.Upsert(history.Record{
+		Key:      "c-b",
+		ConvID:   "c-b",
+		Dir:      dirB,
+		ClosedAt: base.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hist.Upsert(history.Record{
+		Key:      "c-c",
+		ConvID:   "c-c",
+		Dir:      dirC,
+		ClosedAt: base.Add(1 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	app, statePath := newReadyApp(t, state.State{LastDir: dirA}, hist)
+
+	app.seedRecentDirs()
+
+	want := []string{dirA, dirB, dirC}
+	if got := app.ListRecentDirs(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ListRecentDirs() = %#v, want %#v", got, want)
+	}
+	if !app.st.SeededFromHistory {
+		t.Fatal("SeededFromHistory = false, want true")
+	}
+
+	saved := state.Load(statePath)
+	if !saved.SeededFromHistory || saved.LastDir != dirA || !reflect.DeepEqual(saved.RecentDirs, want) {
+		t.Fatalf("persisted state = %#v, want SeededFromHistory=true LastDir=%q RecentDirs=%#v", saved, dirA, want)
+	}
+
+	if err := app.RemoveRecentDir(dirB); err != nil {
+		t.Fatalf("RemoveRecentDir(%q) error: %v", dirB, err)
+	}
+
+	// Re-running seedRecentDirs must keep dirB removed.
+	app.seedRecentDirs()
+
+	wantAfterRemove := []string{dirA, dirC}
+	if got := app.ListRecentDirs(); !reflect.DeepEqual(got, wantAfterRemove) {
+		t.Fatalf("ListRecentDirs() after re-seed = %#v, want %#v", got, wantAfterRemove)
+	}
+	if savedAfter := state.Load(statePath); !reflect.DeepEqual(savedAfter.RecentDirs, wantAfterRemove) {
+		t.Fatalf("persisted RecentDirs after re-seed = %#v, want %#v", savedAfter.RecentDirs, wantAfterRemove)
+	}
+}
+
+func TestListAndRemoveRecentDirs(t *testing.T) {
+	app, statePath := newReadyApp(t, state.State{}, nil)
+	tmp := t.TempDir()
+	dirA := filepath.Join(tmp, "alpha")
+	dirB := filepath.Join(tmp, "beta")
+
+	initial := app.ListRecentDirs()
+	if initial == nil || len(initial) != 0 {
+		t.Fatalf("initial ListRecentDirs() = %#v, want non-nil empty slice", initial)
+	}
+
+	app.recordDir(dirA)
+	app.recordDir(dirB)
+
+	got := app.ListRecentDirs()
+	want := []string{dirB, dirA}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ListRecentDirs() = %#v, want %#v", got, want)
+	}
+
+	// Mutating the returned slice must leave internal state unchanged.
+	got[0] = "mutated"
+	if gotAgain := app.ListRecentDirs(); !reflect.DeepEqual(gotAgain, want) {
+		t.Fatalf("internal RecentDirs mutated: got %#v, want %#v", gotAgain, want)
+	}
+
+	if err := app.RemoveRecentDir(dirB); err != nil {
+		t.Fatalf("RemoveRecentDir(%q) error: %v", dirB, err)
+	}
+	wantAfter := []string{dirA}
+	if gotAfter := app.ListRecentDirs(); !reflect.DeepEqual(gotAfter, wantAfter) {
+		t.Fatalf("ListRecentDirs() after remove = %#v, want %#v", gotAfter, wantAfter)
+	}
+	saved := state.Load(statePath)
+	if !reflect.DeepEqual(saved.RecentDirs, wantAfter) {
+		t.Fatalf("persisted RecentDirs = %#v, want %#v", saved.RecentDirs, wantAfter)
+	}
+
+	if err := app.RemoveRecentDir(filepath.Join(tmp, "nonexistent")); err != nil {
+		t.Fatalf("RemoveRecentDir(nonexistent) error: %v", err)
+	}
+}
+
+func TestCreatePaneAndRestoreFromHistoryRecordRecentDirs(t *testing.T) {
+	tmp := t.TempDir()
+	dirA := filepath.Join(tmp, "projA")
+	dirB := filepath.Join(tmp, "projB")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	hist, err := history.Open(filepath.Join(tmp, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hist.Upsert(history.Record{
+		Key:    "conv-b",
+		ConvID: "conv-b",
+		Name:   "projB",
+		Dir:    dirB,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := pane.New(pane.Deps{
+		Start: func(pty.Options) (pty.Session, error) {
+			return newFakeAppSession(), nil
+		},
+		History: hist,
+		Follow: func(ctx context.Context, _ string, _ func(string)) {
+			<-ctx.Done()
+		},
+		CmdExe:    "cmd.exe",
+		DataDir:   tmp,
+		CtrlCWait: time.Millisecond,
+	})
+	t.Cleanup(func() { mgr.CloseAll() })
+
+	app, statePath := newReadyApp(t, state.State{}, hist)
+	app.mgr = mgr
+
+	if _, err := app.CreatePane(dirA, string(pane.ModePlain), 80, 24); err != nil {
+		t.Fatalf("CreatePane error: %v", err)
+	}
+	if got := app.ListRecentDirs(); !reflect.DeepEqual(got, []string{dirA}) {
+		t.Fatalf("after CreatePane ListRecentDirs() = %#v, want [%q]", got, dirA)
+	}
+	if saved := state.Load(statePath); saved.LastDir != dirA || !reflect.DeepEqual(saved.RecentDirs, []string{dirA}) {
+		t.Fatalf("after CreatePane saved = %#v", saved)
+	}
+
+	res, err := app.RestoreFromHistory("conv-b", 80, 24)
+	if err != nil || res.FocusExisting {
+		t.Fatalf("first RestoreFromHistory = (%+v, %v), want fresh restore", res, err)
+	}
+	if got := app.ListRecentDirs(); !reflect.DeepEqual(got, []string{dirB, dirA}) {
+		t.Fatalf("after RestoreFromHistory ListRecentDirs() = %#v, want [%q, %q]", got, dirB, dirA)
+	}
+
+	if _, err := app.CreatePane(dirA, string(pane.ModePlain), 80, 24); err != nil {
+		t.Fatalf("second CreatePane error: %v", err)
+	}
+	if got := app.ListRecentDirs(); !reflect.DeepEqual(got, []string{dirA, dirB}) {
+		t.Fatalf("after second CreatePane ListRecentDirs() = %#v, want [%q, %q]", got, dirA, dirB)
+	}
+
+	// Restoring an already-open conversation focuses it and leaves recent dir order unchanged.
+	resFocus, err := app.RestoreFromHistory("conv-b", 80, 24)
+	if err != nil || !resFocus.FocusExisting {
+		t.Fatalf("second RestoreFromHistory = (%+v, %v), want FocusExisting=true", resFocus, err)
+	}
+	if got := app.ListRecentDirs(); !reflect.DeepEqual(got, []string{dirA, dirB}) {
+		t.Fatalf("after focused RestoreFromHistory ListRecentDirs() = %#v, want [%q, %q]", got, dirA, dirB)
+	}
+}
+
+func TestListSnippetsSeedsOnce(t *testing.T) {
+	app, statePath := newReadyApp(t, state.State{}, nil)
+
+	got := app.ListSnippets()
+	if !reflect.DeepEqual(got, state.DefaultSnippets) {
+		t.Fatalf("first ListSnippets() = %#v, want %#v", got, state.DefaultSnippets)
+	}
+	if len(got) != 3 {
+		t.Fatalf("len(ListSnippets()) = %d, want 3", len(got))
+	}
+
+	saved := state.Load(statePath)
+	if !saved.SnippetsSeeded || !reflect.DeepEqual(saved.Snippets, state.DefaultSnippets) {
+		t.Fatalf("persisted state after seed = %#v, want SnippetsSeeded=true Snippets=%#v", saved, state.DefaultSnippets)
+	}
+
+	// Mutating returned slice must not affect internal state or DefaultSnippets.
+	got[0].Title = "mutated"
+	if again := app.ListSnippets(); !reflect.DeepEqual(again, state.DefaultSnippets) {
+		t.Fatalf("ListSnippets() after caller mutation = %#v, want %#v", again, state.DefaultSnippets)
+	}
+
+	if err := app.SaveSnippets([]state.Snippet{}); err != nil {
+		t.Fatalf("SaveSnippets([]) error: %v", err)
+	}
+
+	after := app.ListSnippets()
+	if after == nil || len(after) != 0 {
+		t.Fatalf("ListSnippets() after SaveSnippets([]) = %#v, want non-nil empty slice", after)
+	}
+
+	// Reloading from disk must preserve SnippetsSeeded=true and not re-seed defaults.
+	reloadedApp, _ := newReadyApp(t, state.Load(statePath), nil)
+	reloaded := reloadedApp.ListSnippets()
+	if reloaded == nil || len(reloaded) != 0 {
+		t.Fatalf("reloaded ListSnippets() = %#v, want non-nil empty slice", reloaded)
+	}
+}
+
+func TestSaveSnippetsPersists(t *testing.T) {
+	app, statePath := newReadyApp(t, state.State{}, nil)
+
+	input := []state.Snippet{
+		{Title: "", Text: ""},
+		{Title: "build", Text: "go test ./..."},
+		{Title: "  ", Text: "\t\n"},
+		{Title: "title-only", Text: ""},
+		{Title: "", Text: "text-only"},
+	}
+	if err := app.SaveSnippets(input); err != nil {
+		t.Fatalf("SaveSnippets() error: %v", err)
+	}
+
+	want := []state.Snippet{
+		{Title: "build", Text: "go test ./..."},
+		{Title: "title-only", Text: ""},
+		{Title: "", Text: "text-only"},
+	}
+	if got := app.ListSnippets(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ListSnippets() = %#v, want %#v", got, want)
+	}
+
+	saved := state.Load(statePath)
+	if !reflect.DeepEqual(saved.Snippets, want) {
+		t.Fatalf("state.Load().Snippets = %#v, want %#v", saved.Snippets, want)
+	}
+}
+
+type emittedEvent struct {
+	name    string
+	payload map[string]string
+}
+
+func newTestPaneManager(t *testing.T) *pane.Manager {
+	t.Helper()
+	tmp := t.TempDir()
+	hist, err := history.Open(filepath.Join(tmp, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := pane.New(pane.Deps{
+		Start: func(pty.Options) (pty.Session, error) {
+			return newFakeAppSession(), nil
+		},
+		History: hist,
+		Follow: func(ctx context.Context, _ string, _ func(string)) {
+			<-ctx.Done()
+		},
+		CmdExe:    "cmd.exe",
+		DataDir:   tmp,
+		CtrlCWait: time.Millisecond,
+	})
+	t.Cleanup(func() { mgr.CloseAll() })
+	return mgr
+}
+
+func TestRefreshGitCachesGitDirAndEmitsOnlyOnChange(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	gitDir := filepath.Join(repo, ".git")
+	subDir := filepath.Join(repo, "cmd", "app")
+	nonRepo := filepath.Join(tmp, "plain")
+	for _, d := range []string{gitDir, subDir, nonRepo} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	headFile := filepath.Join(gitDir, "HEAD")
+	if err := os.WriteFile(headFile, []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := newTestPaneManager(t)
+	repoPane, err := mgr.Create(subDir, pane.ModePlain, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainPane, err := mgr.Create(nonRepo, pane.ModePlain, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := newReadyApp(t, state.State{}, nil)
+	app.mgr = mgr
+
+	// Guard check: RefreshGit without emitFn or Wails ctx must not panic.
+	appNoEmit, _ := newReadyApp(t, state.State{}, nil)
+	appNoEmit.mgr = mgr
+	appNoEmit.RefreshGit(repoPane.ID)
+
+	var mu sync.Mutex
+	var events []emittedEvent
+	findCalls := map[string]int{}
+
+	app.emitFn = func(name string, payload any) {
+		mu.Lock()
+		defer mu.Unlock()
+		m, _ := payload.(map[string]string)
+		events = append(events, emittedEvent{name: name, payload: m})
+	}
+	app.findGitDirFn = func(dir string) (string, error) {
+		mu.Lock()
+		findCalls[dir]++
+		mu.Unlock()
+		return gitinfo.FindGitDir(dir)
+	}
+
+	// Non-repo initial refresh stays "" -> no event emitted.
+	app.RefreshGit(plainPane.ID)
+	if len(events) != 0 {
+		t.Fatalf("after non-repo RefreshGit events = %#v, want empty", events)
+	}
+
+	// First repo refresh emits "main" and resolves gitDir once.
+	app.RefreshGit(repoPane.ID)
+	want := []emittedEvent{{name: "pane:git", payload: map[string]string{"id": repoPane.ID, "branch": "main"}}}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("after first RefreshGit events = %#v, want %#v", events, want)
+	}
+	if findCalls[subDir] != 1 {
+		t.Fatalf("findCalls[%q] = %d, want 1", subDir, findCalls[subDir])
+	}
+
+	// Second refresh with unchanged HEAD emits nothing and reuses cached gitDir.
+	app.RefreshGit(repoPane.ID)
+	if len(events) != 1 {
+		t.Fatalf("after unchanged RefreshGit events = %#v, want 1 event", events)
+	}
+	if findCalls[subDir] != 1 {
+		t.Fatalf("findCalls[%q] after cached refresh = %d, want 1", subDir, findCalls[subDir])
+	}
+
+	// Switching branch emits new branch while still reusing cached gitDir.
+	if err := os.WriteFile(headFile, []byte("ref: refs/heads/feat/git-bar\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	app.RefreshGit(repoPane.ID)
+	if len(events) != 2 || events[1].payload["branch"] != "feat/git-bar" {
+		t.Fatalf("after branch switch events = %#v", events)
+	}
+	if findCalls[subDir] != 1 {
+		t.Fatalf("findCalls[%q] after branch switch = %d, want 1", subDir, findCalls[subDir])
+	}
+
+	// Removing .git transitions branch to "" and emits clearing event.
+	if err := os.RemoveAll(gitDir); err != nil {
+		t.Fatal(err)
+	}
+	app.RefreshGit(repoPane.ID)
+	if len(events) != 3 || events[2].payload["branch"] != "" {
+		t.Fatalf("after .git removal events = %#v, want branch=\"\"", events)
+	}
+}
+
+func TestPollGitSkipsUNCDirsAndEvictsClosedPanes(t *testing.T) {
+	mgr := newTestPaneManager(t)
+	localDir := filepath.Join(t.TempDir(), "local")
+	uncDir := `\\wsl.localhost\AgentDeck\home\agentdeck\repo`
+
+	localPane, err := mgr.Create(localDir, pane.ModePlain, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncPane, err := mgr.Create(uncDir, pane.ModePlain, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := newReadyApp(t, state.State{}, nil)
+	app.mgr = mgr
+
+	var mu sync.Mutex
+	queried := map[string]int{}
+	var events []emittedEvent
+
+	app.findGitDirFn = func(dir string) (string, error) {
+		mu.Lock()
+		queried[dir]++
+		mu.Unlock()
+		return dir + "/.git", nil
+	}
+	app.readBranchFn = func(gd string) (string, error) {
+		if gd == uncDir+"/.git" {
+			return "unc-main", nil
+		}
+		return "local-main", nil
+	}
+	app.emitFn = func(name string, payload any) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, emittedEvent{name: name, payload: payload.(map[string]string)})
+	}
+
+	app.pollGitOnce()
+
+	if queried[uncDir] != 0 {
+		t.Fatalf("pollGitOnce queried UNC dir %d times, want 0", queried[uncDir])
+	}
+	if queried[localDir] != 1 {
+		t.Fatalf("pollGitOnce queried localDir %d times, want 1", queried[localDir])
+	}
+	wantPoll := []emittedEvent{{name: "pane:git", payload: map[string]string{"id": localPane.ID, "branch": "local-main"}}}
+	if !reflect.DeepEqual(events, wantPoll) {
+		t.Fatalf("after pollGitOnce events = %#v, want %#v", events, wantPoll)
+	}
+
+	// Explicit RefreshGit (on focus/create) still reads UNC directories.
+	app.RefreshGit(uncPane.ID)
+	if queried[uncDir] != 1 {
+		t.Fatalf("RefreshGit(unc) queried UNC dir %d times, want 1", queried[uncDir])
+	}
+	if len(events) != 2 || events[1].payload["id"] != uncPane.ID || events[1].payload["branch"] != "unc-main" {
+		t.Fatalf("after RefreshGit(unc) events = %#v", events)
+	}
+
+	// Closing localPane and polling evicts localPane from gitCache.
+	if err := mgr.Close(localPane.ID); err != nil {
+		t.Fatal(err)
+	}
+	app.pollGitOnce()
+
+	app.gitMu.Lock()
+	_, stillCached := app.gitCache[localPane.ID]
+	app.gitMu.Unlock()
+	if stillCached {
+		t.Fatalf("closed pane %q still in gitCache", localPane.ID)
+	}
+}
+
+func TestRefreshGitAbandonsSlowReadOverTimeout(t *testing.T) {
+	mgr := newTestPaneManager(t)
+	dir := filepath.Join(t.TempDir(), "slow-repo")
+	p, err := mgr.Create(dir, pane.ModePlain, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := newReadyApp(t, state.State{}, nil)
+	app.mgr = mgr
+	app.gitTimeout = 25 * time.Millisecond
+
+	var mu sync.Mutex
+	var events []emittedEvent
+	app.emitFn = func(name string, payload any) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, emittedEvent{name: name, payload: payload.(map[string]string)})
+	}
+	app.findGitDirFn = func(d string) (string, error) { return d + "/.git", nil }
+	app.readBranchFn = func(string) (string, error) { return "main", nil }
+
+	app.RefreshGit(p.ID)
+	if len(events) != 1 || events[0].payload["branch"] != "main" {
+		t.Fatalf("initial events = %#v, want main", events)
+	}
+
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	app.readBranchFn = func(string) (string, error) {
+		<-block
+		return "never-seen", nil
+	}
+
+	start := time.Now()
+	app.RefreshGit(p.ID)
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("slow RefreshGit took %v, want abandoned near 25ms", elapsed)
+	}
+	if len(events) != 1 {
+		t.Fatalf("events after timeout = %#v, want unchanged (len 1)", events)
+	}
+
+	// Restoring fast reader returning "main" confirms cached branch "main" was preserved across timeout.
+	app.readBranchFn = func(string) (string, error) { return "main", nil }
+	app.RefreshGit(p.ID)
+	if len(events) != 1 {
+		t.Fatalf("events after restoring main = %#v, want no duplicate event", events)
+	}
+}
+
+func TestRefreshGitDeliversBranchAfterEarlyPollBeforeViewMount(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	gitDir := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := newTestPaneManager(t)
+	p, err := mgr.Create(repo, pane.ModePlain, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := newReadyApp(t, state.State{}, nil)
+	app.mgr = mgr
+
+	var mu sync.Mutex
+	var events []emittedEvent
+	app.emitFn = func(name string, payload any) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, emittedEvent{name: name, payload: payload.(map[string]string)})
+	}
+
+	// Simulate 5s poller running after mgr.Create added the pane, before frontend addView mounted views.get(id).
+	app.pollGitOnce()
+	if len(events) != 1 || events[0].payload["branch"] != "main" {
+		t.Fatalf("after early pollGitOnce events = %#v, want 1 main event", events)
+	}
+
+	// Frontend discards that early event (views.get(id) absent), mounts the view, and calls RefreshGit(id).
+	// RefreshGit must still deliver "main" once for this newly mounted pane.
+	app.RefreshGit(p.ID)
+	if len(events) != 2 || events[1].payload["id"] != p.ID || events[1].payload["branch"] != "main" {
+		t.Fatalf("after first explicit RefreshGit events = %#v, want second main event delivered to mounted view", events)
+	}
+
+	// Subsequent explicit RefreshGit and background polls with unchanged branch must stay silent.
+	app.RefreshGit(p.ID)
+	app.pollGitOnce()
+	if len(events) != 2 {
+		t.Fatalf("after subsequent unchanged refreshes events = %#v, want len 2", events)
+	}
+}
+
+func TestResolvePathsRealFilesDirsAndUnknownPane(t *testing.T) {
+	tmp := t.TempDir()
+	subDir := filepath.Join(tmp, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existingFile := filepath.Join(subDir, "a.go")
+	if err := os.WriteFile(existingFile, []byte("package sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spacedFile := filepath.Join(subDir, "a b.md")
+	if err := os.WriteFile(spacedFile, []byte("# doc\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := newReadyApp(t, state.State{}, nil)
+	app.paneDirFn = func(id string) (string, bool) {
+		if id == "p1" {
+			return tmp, true
+		}
+		return "", false
+	}
+
+	wantFile, ok := filelink.ToWindows(tmp, "sub/a.go")
+	if !ok {
+		t.Fatal("ToWindows(tmp, sub/a.go) failed")
+	}
+	wantDir, ok := filelink.ToWindows(tmp, "sub")
+	if !ok {
+		t.Fatal("ToWindows(tmp, sub) failed")
+	}
+	wantSpaced, ok := filelink.ToWindows(tmp, "sub/a b.md")
+	if !ok {
+		t.Fatal("ToWindows(tmp, sub/a b.md) failed")
+	}
+
+	fileURL := "file://" + strings.ReplaceAll(filepath.ToSlash(spacedFile), " ", "%20")
+	candidates := []string{
+		"sub/a.go",
+		"sub",
+		"sub/missing.go",
+		fileURL,
+		"https://example.com/a.go",
+	}
+	got := app.ResolvePaths("p1", candidates)
+	want := []string{
+		wantFile,
+		wantDir,
+		"",
+		wantSpaced,
+		"",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ResolvePaths(p1) = %#v, want %#v", got, want)
+	}
+
+	// Unknown paneID returns all "" with matching length.
+	gotUnknown := app.ResolvePaths("unknown", candidates)
+	wantUnknown := make([]string, len(candidates))
+	if !reflect.DeepEqual(gotUnknown, wantUnknown) {
+		t.Fatalf("ResolvePaths(unknown) = %#v, want %#v", gotUnknown, wantUnknown)
+	}
+
+	// Empty candidate slice returns non-nil empty slice.
+	gotEmpty := app.ResolvePaths("p1", nil)
+	if gotEmpty == nil || len(gotEmpty) != 0 {
+		t.Fatalf("ResolvePaths(nil) = %#v, want non-nil empty slice", gotEmpty)
+	}
+
+	// Also verify default pane.Manager lookup and Windows drive translation (D:\... -> /mnt/d/...).
+	mgr := newTestPaneManager(t)
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := mgr.Create(wd, pane.ModePlain, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appMgr, _ := newReadyApp(t, state.State{}, nil)
+	appMgr.mgr = mgr
+	wantAppGo, ok := filelink.ToWindows(wd, "app.go")
+	if !ok {
+		t.Fatal("ToWindows(wd, app.go) failed")
+	}
+	gotMgr := appMgr.ResolvePaths(p.ID, []string{"app.go", "nonexistent_12345.go"})
+	wantMgr := []string{wantAppGo, ""}
+	if !reflect.DeepEqual(gotMgr, wantMgr) {
+		t.Fatalf("ResolvePaths via mgr = %#v, want %#v", gotMgr, wantMgr)
+	}
+}
+
+func TestResolvePathsCachesFor30sPerPane(t *testing.T) {
+	tmp := t.TempDir()
+	target := filepath.Join(tmp, "cached.go")
+	if err := os.WriteFile(target, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	statCalls := 0
+
+	app, _ := newReadyApp(t, state.State{}, nil)
+	app.paneDirFn = func(id string) (string, bool) {
+		if id == "p1" || id == "p2" {
+			return tmp, true
+		}
+		return "", false
+	}
+	app.nowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	app.statFn = func(winPath string) (os.FileInfo, error) {
+		mu.Lock()
+		statCalls++
+		mu.Unlock()
+		return statWinPath(winPath)
+	}
+
+	wantWin, _ := filelink.ToWindows(tmp, "cached.go")
+
+	// Initial resolve stats once.
+	if got := app.ResolvePaths("p1", []string{"cached.go"}); !reflect.DeepEqual(got, []string{wantWin}) {
+		t.Fatalf("initial ResolvePaths = %#v, want [%q]", got, wantWin)
+	}
+	if statCalls != 1 {
+		t.Fatalf("statCalls = %d, want 1", statCalls)
+	}
+
+	// Within 30s (at +29s), equivalent candidate "./cached.go" on same pane hits cache even after file removal.
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	now = now.Add(29 * time.Second)
+	mu.Unlock()
+
+	if got := app.ResolvePaths("p1", []string{"./cached.go"}); !reflect.DeepEqual(got, []string{wantWin}) {
+		t.Fatalf("cached ResolvePaths at +29s = %#v, want [%q]", got, wantWin)
+	}
+	if statCalls != 1 {
+		t.Fatalf("statCalls at +29s = %d, want 1", statCalls)
+	}
+
+	// Different pane p2 does not share p1's cache entry and observes the removed file.
+	if got := app.ResolvePaths("p2", []string{"cached.go"}); !reflect.DeepEqual(got, []string{""}) {
+		t.Fatalf("ResolvePaths(p2) = %#v, want [\"\"]", got)
+	}
+	if statCalls != 2 {
+		t.Fatalf("statCalls after p2 = %d, want 2", statCalls)
+	}
+
+	// At +30s from initial p1 stat, p1's cache entry expires and re-stats, seeing the file is gone.
+	mu.Lock()
+	now = now.Add(1 * time.Second)
+	mu.Unlock()
+
+	if got := app.ResolvePaths("p1", []string{"cached.go"}); !reflect.DeepEqual(got, []string{""}) {
+		t.Fatalf("ResolvePaths(p1) after 30s expiry = %#v, want [\"\"]", got)
+	}
+	if statCalls != 3 {
+		t.Fatalf("statCalls after expiry = %d, want 3", statCalls)
+	}
+}
+
+func TestResolvePathsStatTimeoutTreatsSlowPathAsMissing(t *testing.T) {
+	tmp := t.TempDir()
+	app, _ := newReadyApp(t, state.State{}, nil)
+	app.paneDirFn = func(id string) (string, bool) {
+		return tmp, id == "p1"
+	}
+	app.statTimeout = 25 * time.Millisecond
+
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	app.statFn = func(string) (os.FileInfo, error) {
+		<-block
+		return nil, nil
+	}
+
+	start := time.Now()
+	got := app.ResolvePaths("p1", []string{"slow.go"})
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("ResolvePaths took %v, want abandoned near 25ms", elapsed)
+	}
+	if !reflect.DeepEqual(got, []string{""}) {
+		t.Fatalf("ResolvePaths on timeout = %#v, want [\"\"]", got)
+	}
+}
+
+func TestResolvePathsEvictsCacheOnPaneExit(t *testing.T) {
+	tmp := t.TempDir()
+	target := filepath.Join(tmp, "live.go")
+	if err := os.WriteFile(target, []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := newReadyApp(t, state.State{}, nil)
+	hist, err := history.Open(filepath.Join(tmp, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := pane.New(pane.Deps{
+		Start: func(pty.Options) (pty.Session, error) {
+			return newFakeAppSession(), nil
+		},
+		History: hist,
+		Events:  emitter{app},
+		Follow: func(ctx context.Context, _ string, _ func(string)) {
+			<-ctx.Done()
+		},
+		CmdExe:    "cmd.exe",
+		DataDir:   tmp,
+		CtrlCWait: time.Millisecond,
+	})
+	t.Cleanup(func() { mgr.CloseAll() })
+	app.mgr = mgr
+
+	p, err := mgr.Create(tmp, pane.ModePlain, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantWin, _ := filelink.ToWindows(tmp, "live.go")
+	if got := app.ResolvePaths(p.ID, []string{"live.go"}); !reflect.DeepEqual(got, []string{wantWin}) {
+		t.Fatalf("ResolvePaths before close = %#v, want [%q]", got, wantWin)
+	}
+
+	app.pathMu.Lock()
+	cachedBefore := len(app.pathCache)
+	app.pathMu.Unlock()
+	if cachedBefore == 0 {
+		t.Fatal("expected pathCache to contain entry before pane exit")
+	}
+
+	if err := mgr.Close(p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		app.pathMu.Lock()
+		remaining := len(app.pathCache)
+		app.pathMu.Unlock()
+		if remaining == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected pathCache to be evicted after pane exit, still has %d entries", remaining)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestOpenInEditorBuildsVSCodeURLAndPropagatesError(t *testing.T) {
+	app, _ := newReadyApp(t, state.State{}, nil)
+
+	// Default non-Windows openURL succeeds without error.
+	if err := app.OpenInEditor(`D:\x`, 0, 0); err != nil {
+		t.Fatalf("default OpenInEditor error: %v", err)
+	}
+
+	var gotURL string
+	app.openURLFn = func(u string) error {
+		gotURL = u
+		return nil
+	}
+	if err := app.OpenInEditor(`D:\a b\c.go`, 12, 3); err != nil {
+		t.Fatalf("OpenInEditor error: %v", err)
+	}
+	wantURL := "vscode://file/D:/a%20b/c.go:12:3"
+	if gotURL != wantURL {
+		t.Fatalf("OpenInEditor opened %q, want %q", gotURL, wantURL)
+	}
+
+	wantErr := errors.New("protocol not registered")
+	app.openURLFn = func(string) error { return wantErr }
+	if err := app.OpenInEditor(`D:\x`, 1, 0); !errors.Is(err, wantErr) {
+		t.Fatalf("OpenInEditor error = %v, want %v", err, wantErr)
+	}
+}

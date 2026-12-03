@@ -1,0 +1,57 @@
+export type PaneInfo = { id: string; name: string; color: string; dir: string; convId: string; mode: 'agy' | 'plain' }
+export type HistoryRecord = {
+  key: string
+  convId: string
+  name: string
+  color: string
+  dir: string
+  paneId: string
+  createdAt: string
+  closedAt: string
+}
+export type RestoreResult = { pane: PaneInfo; focusExisting: boolean }
+export type Mode = 'agy' | 'plain'
+export type Snippet = { title: string; text: string }
+
+declare global {
+  interface Window {
+    go: any
+    runtime: any
+  }
+}
+
+const app = () => window.go.main.App
+
+export const api = {
+  createPane: (dir: string, mode: Mode, cols: number, rows: number): Promise<PaneInfo> => app().CreatePane(dir, mode, cols, rows),
+  restoreFromHistory: (key: string, cols: number, rows: number): Promise<RestoreResult> => app().RestoreFromHistory(key, cols, rows),
+  writePane: (id: string, data: string): Promise<void> => app().WritePane(id, data),
+  resizePane: (id: string, cols: number, rows: number): Promise<void> => app().ResizePane(id, cols, rows),
+  closePane: (id: string): Promise<void> => app().ClosePane(id),
+  renamePane: (id: string, name: string): Promise<void> => app().RenamePane(id, name),
+  setPaneColor: (id: string, color: string): Promise<void> => app().SetPaneColor(id, color),
+  listHistory: (query: string): Promise<HistoryRecord[]> => app().ListHistory(query),
+  deleteHistory: (key: string): Promise<void> => app().DeleteHistory(key),
+  pickDirectory: (): Promise<string> => app().PickDirectory(),
+  listRecentDirs: (): Promise<string[]> => app().ListRecentDirs(),
+  removeRecentDir: (dir: string): Promise<void> => app().RemoveRecentDir(dir),
+  listSnippets: (): Promise<Snippet[]> => app().ListSnippets(),
+  saveSnippets: (list: Snippet[]): Promise<void> => app().SaveSnippets(list),
+  validateDir: (dir: string): Promise<string> => app().ValidateDir(dir),
+  palette: (): Promise<string[]> => app().Palette(),
+  flashTaskbar: (): Promise<void> => app().FlashTaskbar(),
+  refreshGit: (id: string): Promise<void> => app().RefreshGit(id),
+  resolvePaths: (paneId: string, candidates: string[]): Promise<string[]> => app().ResolvePaths(paneId, candidates),
+  openInEditor: (path: string, line: number, col: number): Promise<void> => app().OpenInEditor(path, line, col),
+}
+
+export function onEvent<T>(name: string, cb: (payload: T) => void) {
+  window.runtime.EventsOn(name, cb)
+}
+
+export function b64ToBytes(b64: string): Uint8Array {
+  const s = atob(b64)
+  const out = new Uint8Array(s.length)
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i)
+  return out
+}

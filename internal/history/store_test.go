@@ -93,3 +93,52 @@ func TestCorruptFileReturnsError(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMultiInstanceUpsertPreservesOtherInstanceRecords(t *testing.T) {
+	s1, p := open(t)
+	s2, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.Upsert(Record{Key: "a", Name: "first", ClosedAt: tm(10)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Upsert(Record{Key: "b", Name: "second", ClosedAt: tm(11)}); err != nil {
+		t.Fatal(err)
+	}
+	l1 := s1.List("")
+	if len(l1) != 2 || l1[0].Key != "b" || l1[1].Key != "a" {
+		t.Fatalf("s1.List=%+v", l1)
+	}
+	s3, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l3 := s3.List("")
+	if len(l3) != 2 || l3[0].Key != "b" || l3[1].Key != "a" {
+		t.Fatalf("s3.List=%+v", l3)
+	}
+}
+
+func TestMultiInstanceDeletePreservesOtherInstanceRecords(t *testing.T) {
+	s1, p := open(t)
+	if err := s1.Upsert(Record{Key: "a", Name: "first", ClosedAt: tm(10)}); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.Upsert(Record{Key: "b", Name: "second", ClosedAt: tm(11)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.Delete("a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s2.Get("a"); ok {
+		t.Fatal("a should be deleted")
+	}
+	if _, ok := s1.Get("b"); !ok {
+		t.Fatal("b should be preserved after s1.Delete(a)")
+	}
+}

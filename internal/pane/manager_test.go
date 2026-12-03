@@ -325,16 +325,35 @@ func TestClosePlainWithoutConvDoesNotWriteHistory(t *testing.T) {
 	}
 }
 
+func TestConvPersistedImmediatelyWithoutClose(t *testing.T) {
+	e := newEnv(t)
+	info := e.create(`D:\x`, ModeAgy)
+	e.conv(info.ID, "c1")
+	r, ok := e.hist.Get("c1")
+	if !ok || r.Name != info.Name || r.Color != info.Color || r.Dir != `D:\x` || r.ConvID != "c1" || r.PaneID != info.ID {
+		t.Fatalf("not persisted immediately: %+v %v", r, ok)
+	}
+	if err := e.m.Rename(info.ID, "影联影像"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.m.SetColor(info.ID, "#abcdef"); err != nil {
+		t.Fatal(err)
+	}
+	r, ok = e.hist.Get("c1")
+	if !ok || r.Name != "影联影像" || r.Color != "#abcdef" {
+		t.Fatalf("rename/color not persisted immediately: %+v %v", r, ok)
+	}
+}
+
 func TestRestoreFocusesOpenConversation(t *testing.T) {
 	e := newEnv(t)
 	info := e.create(`D:\x`, ModeAgy)
 	e.conv(info.ID, "c1")
-	e.conv(info.ID, "c2") // archives c1 while still open? no: c1 is no longer open
+	e.conv(info.ID, "c2") // c1 archived, c2 persisted immediately while still open
 	got, focus, err := e.m.Restore("c1", 80, 24)
 	if err != nil || focus {
 		t.Fatalf("c1 is closed conversation; got focus=%v err=%v", focus, err)
 	}
-	e.hist.Upsert(history.Record{Key: "c2", ConvID: "c2"})
 	got, focus, err = e.m.Restore("c2", 80, 24)
 	if err != nil || !focus || got.ID != info.ID {
 		t.Fatalf("%+v %v %v", got, focus, err)
@@ -496,8 +515,9 @@ func TestFallbackSkipsConversationOpenElsewhere(t *testing.T) {
 	e.mu.Unlock()
 	e.m.Close(b.ID)
 	e.waitExit(b.ID)
-	if l := e.hist.List(""); len(l) != 0 {
-		t.Fatalf("closed empty pane should not write history: %+v", l)
+	l := e.hist.List("")
+	if len(l) != 1 || l[0].Key != "c1" || l[0].PaneID != a.ID || l[0].Name != a.Name {
+		t.Fatalf("closed empty pane should not overwrite open pane history: %+v", l)
 	}
 }
 

@@ -53,11 +53,30 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
+func readDisk(path string) (map[string]Record, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	var list []Record
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil, false
+	}
+	recs := make(map[string]Record, len(list))
+	for _, r := range list {
+		recs[r.Key] = r
+	}
+	return recs, true
+}
+
 func (s *Store) Path() string { return s.path }
 
 func (s *Store) Upsert(r Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if disk, ok := readDisk(s.path); ok {
+		s.recs = disk
+	}
 	s.recs[r.Key] = r
 	return s.save()
 }
@@ -65,6 +84,9 @@ func (s *Store) Upsert(r Record) error {
 func (s *Store) Delete(key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if disk, ok := readDisk(s.path); ok {
+		s.recs = disk
+	}
 	delete(s.recs, key)
 	return s.save()
 }
@@ -72,6 +94,9 @@ func (s *Store) Delete(key string) error {
 func (s *Store) Get(key string) (Record, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if disk, ok := readDisk(s.path); ok {
+		s.recs = disk
+	}
 	r, ok := s.recs[key]
 	return r, ok
 }
@@ -79,6 +104,9 @@ func (s *Store) Get(key string) (Record, bool) {
 func (s *Store) List(query string) []Record {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if disk, ok := readDisk(s.path); ok {
+		s.recs = disk
+	}
 	q := strings.ToLower(strings.TrimSpace(query))
 	out := make([]Record, 0, len(s.recs))
 	for _, r := range s.recs {
@@ -105,12 +133,27 @@ func (s *Store) save() error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	f, err := os.CreateTemp(dir, ".history-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, s.path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }

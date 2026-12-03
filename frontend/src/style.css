@@ -66,7 +66,7 @@ body.resizing-col, body.resizing-col * { cursor: row-resize !important; user-sel
 .history-group.collapsed .history-group-items { display: none; }
 .history-item { margin-bottom: 8px; cursor: pointer; }
 .history-item:last-child { margin-bottom: 0; }
-.history-bar { display: flex; align-items: center; height: 24px; padding: 0 8px; color: #fff; font-size: 12px; font-weight: bold; border-radius: 3px 3px 0 0; }
+.history-bar { display: flex; align-items: center; height: 24px; padding: 0 8px; color: #fff; font-size: 12px; font-weight: bold; border-radius: 3px; }
 .history-item:hover .history-bar { filter: brightness(1.2); }
 .history-del { margin-left: auto; display: none; background: rgba(0,0,0,0.3); color: #fff; border: none; border-radius: 3px; font-size: 11px; cursor: pointer; }
 .history-item:hover .history-del { display: block; }

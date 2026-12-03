@@ -147,6 +147,18 @@ func (m *Manager) Restore(key string, cols, rows int) (Info, bool, error) {
 		mode, carry = ModePlain, rec.Key
 	}
 	got, err := m.start(info, mode, carry, cols, rows)
+	if err == nil && mode == ModeResume && strings.TrimSpace(got.ConvID) != "" {
+		m.mu.Lock()
+		var updated *history.Record
+		if p, ok := m.panes[got.ID]; ok {
+			r := m.record(p, got.ConvID, got.ConvID)
+			updated = &r
+		}
+		m.mu.Unlock()
+		if updated != nil {
+			m.d.History.Upsert(*updated)
+		}
+	}
 	return got, false, err
 }
 
@@ -222,6 +234,10 @@ func (m *Manager) env(id string) []string {
 }
 
 func (m *Manager) onConv(p *pane, id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
 	m.mu.Lock()
 	if p.closing {
 		// finish() owns archiving now; just remember the latest ID.
@@ -230,14 +246,14 @@ func (m *Manager) onConv(p *pane, id string) {
 		m.mu.Unlock()
 		return
 	}
-	old := p.info.ConvID
+	old := strings.TrimSpace(p.info.ConvID)
 	if old == id {
 		m.conv[id] = p.info.ID
 		m.mu.Unlock()
 		return
 	}
 	var archive *history.Record
-	if old = strings.TrimSpace(old); old != "" {
+	if old != "" {
 		r := m.record(p, old, old)
 		archive = &r
 		if m.conv[old] == p.info.ID {
@@ -247,10 +263,12 @@ func (m *Manager) onConv(p *pane, id string) {
 	p.info.ConvID = id
 	p.key = ""
 	m.conv[id] = p.info.ID
+	current := m.record(p, id, id)
 	m.mu.Unlock()
 	if archive != nil {
 		m.d.History.Upsert(*archive)
 	}
+	m.d.History.Upsert(current)
 	if m.d.Events != nil {
 		m.d.Events.Conv(p.info.ID, id)
 	}
@@ -300,25 +318,43 @@ func (m *Manager) Resize(id string, cols, rows int) error {
 func (m *Manager) Rename(id, name string) error {
 	name = strings.TrimSpace(name)
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	p, ok := m.panes[id]
 	if !ok {
+		m.mu.Unlock()
 		return ErrNoSuchPane
 	}
+	var updated *history.Record
 	if name != "" {
 		p.info.Name = name
+		if convID := strings.TrimSpace(p.info.ConvID); convID != "" {
+			r := m.record(p, convID, convID)
+			updated = &r
+		}
+	}
+	m.mu.Unlock()
+	if updated != nil {
+		m.d.History.Upsert(*updated)
 	}
 	return nil
 }
 
 func (m *Manager) SetColor(id, color string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	p, ok := m.panes[id]
 	if !ok {
+		m.mu.Unlock()
 		return ErrNoSuchPane
 	}
 	p.info.Color = color
+	var updated *history.Record
+	if convID := strings.TrimSpace(p.info.ConvID); convID != "" {
+		r := m.record(p, convID, convID)
+		updated = &r
+	}
+	m.mu.Unlock()
+	if updated != nil {
+		m.d.History.Upsert(*updated)
+	}
 	return nil
 }
 

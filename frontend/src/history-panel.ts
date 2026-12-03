@@ -8,13 +8,6 @@ import {
   type HistoryGroup,
 } from './history-groups'
 
-function fmt(ts: string) {
-  const d = new Date(ts)
-  if (isNaN(d.getTime()) || d.getFullYear() < 2000) return ''
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
-}
-
 export class HistoryPanel {
   readonly el: HTMLElement
   private input: HTMLInputElement
@@ -169,12 +162,13 @@ export class HistoryPanel {
       this.refresh()
     }
     bar.append(name, del)
-    const meta = document.createElement('div')
-    meta.className = 'history-meta'
-    const parts = [fmt(r.closedAt)].filter(Boolean)
-    if (!r.convId) parts.push('无对话')
-    meta.textContent = parts.join(' · ')
-    row.append(bar, meta)
+    row.append(bar)
+    if (!r.convId) {
+      const meta = document.createElement('div')
+      meta.className = 'history-meta'
+      meta.textContent = '无对话'
+      row.append(meta)
+    }
     row.onclick = () => {
       this.onPick(r)
       this.hide()

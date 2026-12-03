@@ -159,9 +159,11 @@ export function createPaneLinks(deps: PaneLinksDeps) {
     if (deps.isDisposed()) return
     try {
       await deps.openInEditor(resolved, line, col)
-    } catch {
+    } catch (err) {
       if (!deps.isDisposed()) {
-        deps.onToast?.('无法用 VS Code 打开：' + resolved)
+        const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+        const msg = raw.trim()
+        deps.onToast?.(msg || '无法打开：' + resolved)
       }
     }
   }

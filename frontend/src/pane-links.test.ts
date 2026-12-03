@@ -284,8 +284,9 @@ describe('createPaneLinks', () => {
     expect(toasts).toEqual([])
   })
 
-  test('toasts exact error message when openInEditor rejects', async () => {
+  test('toasts backend error messages (Error or string) and falls back when empty', async () => {
     const toasts: string[] = []
+    let nextReject: unknown = new Error('无法用系统默认程序打开：D:\\proj\\a.xlsx')
     const links = createPaneLinks({
       paneId: 'p1',
       getBuffer: () => mockBuffer(['编辑 main.ts:7']),
@@ -293,16 +294,36 @@ describe('createPaneLinks', () => {
       isDisposed: () => false,
       resolvePaths: async () => ['D:\\proj\\src\\main.ts'],
       openInEditor: async () => {
-        throw new Error('ShellExecuteW failed')
+        throw nextReject
       },
       onToast: (m) => toasts.push(m),
     })
 
     const result = await provideLinksAsync(links.provideLinks, 1)
     expect(result).toHaveLength(1)
+
     result![0].activate({} as MouseEvent, result![0].text)
     await vi.waitFor(() => {
-      expect(toasts).toEqual(['无法用 VS Code 打开：D:\\proj\\src\\main.ts'])
+      expect(toasts).toEqual(['无法用系统默认程序打开：D:\\proj\\a.xlsx'])
+    })
+
+    nextReject = '为防止误运行，已拦截用系统默认程序打开：D:\\proj\\a.exe'
+    result![0].activate({} as MouseEvent, result![0].text)
+    await vi.waitFor(() => {
+      expect(toasts).toEqual([
+        '无法用系统默认程序打开：D:\\proj\\a.xlsx',
+        '为防止误运行，已拦截用系统默认程序打开：D:\\proj\\a.exe',
+      ])
+    })
+
+    nextReject = '   '
+    result![0].activate({} as MouseEvent, result![0].text)
+    await vi.waitFor(() => {
+      expect(toasts).toEqual([
+        '无法用系统默认程序打开：D:\\proj\\a.xlsx',
+        '为防止误运行，已拦截用系统默认程序打开：D:\\proj\\a.exe',
+        '无法打开：D:\\proj\\src\\main.ts',
+      ])
     })
   })
 
@@ -437,7 +458,7 @@ describe('createPaneLinks', () => {
     )
     let failOpen = false
     const openInEditor = vi.fn(async () => {
-      if (failOpen) throw new Error('no vscode')
+      if (failOpen) throw new Error('无法用 VS Code 打开：D:\\a.md')
     })
     const toasts: string[] = []
 

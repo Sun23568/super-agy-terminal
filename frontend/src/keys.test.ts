@@ -23,6 +23,7 @@ describe('isModalAllowedAction', () => {
     'focusDown',
     'palette',
     'composer',
+    'openSettings',
     'fontUp',
     'fontDown',
     'fontReset',
@@ -39,6 +40,7 @@ describe('actionFor new shortcuts', () => {
   test.each<[string, Action]>([
     ['KeyP', 'palette'],
     ['KeyI', 'composer'],
+    ['Comma', 'openSettings'],
     ['Equal', 'fontUp'],
     ['NumpadAdd', 'fontUp'],
     ['Minus', 'fontDown'],

@@ -12,6 +12,9 @@ export type HistoryRecord = {
 export type RestoreResult = { pane: PaneInfo; focusExisting: boolean }
 export type Mode = 'agy' | 'plain'
 export type Snippet = { title: string; text: string }
+export type FileOpenMode = 'vscode' | 'system'
+export type FileOpenRule = { ext: string; mode: FileOpenMode }
+export type FileOpenConfig = { defaultMode: FileOpenMode; dirMode: FileOpenMode; rules: FileOpenRule[] }
 
 declare global {
   interface Window {
@@ -37,6 +40,9 @@ export const api = {
   removeRecentDir: (dir: string): Promise<void> => app().RemoveRecentDir(dir),
   listSnippets: (): Promise<Snippet[]> => app().ListSnippets(),
   saveSnippets: (list: Snippet[]): Promise<void> => app().SaveSnippets(list),
+  getFileOpenConfig: (): Promise<FileOpenConfig> => app().GetFileOpenConfig(),
+  saveFileOpenConfig: (cfg: FileOpenConfig): Promise<FileOpenConfig> => app().SaveFileOpenConfig(cfg),
+  resetFileOpenConfig: (): Promise<FileOpenConfig> => app().ResetFileOpenConfig(),
   validateDir: (dir: string): Promise<string> => app().ValidateDir(dir),
   palette: (): Promise<string[]> => app().Palette(),
   flashTaskbar: (): Promise<void> => app().FlashTaskbar(),

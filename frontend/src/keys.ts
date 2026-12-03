@@ -14,6 +14,7 @@ export type Action =
   | 'paste'
   | 'palette'
   | 'composer'
+  | 'openSettings'
   | 'fontUp'
   | 'fontDown'
   | 'fontReset'
@@ -42,6 +43,7 @@ export function actionFor(e: KeyboardEvent): Action | null {
     case 'KeyV': return 'paste'
     case 'KeyP': return 'palette'
     case 'KeyI': return 'composer'
+    case 'Comma': return 'openSettings'
     case 'Equal':
     case 'NumpadAdd': return 'fontUp'
     case 'Minus':

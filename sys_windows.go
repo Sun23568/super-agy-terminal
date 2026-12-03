@@ -102,6 +102,9 @@ func openURL(u string) error {
 	runtime.KeepAlive(verb)
 	runtime.KeepAlive(target)
 	if r1 <= 32 {
+		if r1 == 31 { // SE_ERR_NOASSOC
+			return fmt.Errorf("ShellExecuteW failed (code %d): %w", r1, errNoAssociation)
+		}
 		if callErr != nil && callErr != syscall.Errno(0) {
 			return fmt.Errorf("ShellExecuteW failed (code %d): %w", r1, callErr)
 		}

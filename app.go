@@ -406,6 +406,73 @@ func (a *App) SaveSnippets(list []state.Snippet) error {
 	return state.Save(a.statePath, a.st)
 }
 
+func cloneFileOpenConfig(cfg state.FileOpenConfig) state.FileOpenConfig {
+	rules := make([]state.FileOpenRule, len(cfg.Rules))
+	copy(rules, cfg.Rules)
+	return state.FileOpenConfig{
+		DefaultMode: cfg.DefaultMode,
+		DirMode:     cfg.DirMode,
+		Rules:       rules,
+	}
+}
+
+func (a *App) currentFileOpenConfig() state.FileOpenConfig {
+	a.stMu.Lock()
+	defer a.stMu.Unlock()
+	if !a.st.FileOpenSeeded {
+		a.st.FileOpen = state.DefaultFileOpenConfig()
+		a.st.FileOpenSeeded = true
+		if a.statePath != "" {
+			state.Save(a.statePath, a.st)
+		}
+	} else {
+		a.st.FileOpen = state.SanitizeLoadedFileOpenConfig(a.st.FileOpen)
+	}
+	return cloneFileOpenConfig(a.st.FileOpen)
+}
+
+func (a *App) GetFileOpenConfig() state.FileOpenConfig {
+	a.wait()
+	return a.currentFileOpenConfig()
+}
+
+func (a *App) SaveFileOpenConfig(cfg state.FileOpenConfig) (state.FileOpenConfig, error) {
+	a.wait()
+	norm, err := state.NormalizeFileOpenConfig(cfg)
+	if err != nil {
+		return state.FileOpenConfig{}, err
+	}
+	a.stMu.Lock()
+	defer a.stMu.Unlock()
+	next := a.st
+	next.FileOpen = cloneFileOpenConfig(norm)
+	next.FileOpenSeeded = true
+	if a.statePath != "" {
+		if err := state.Save(a.statePath, next); err != nil {
+			return state.FileOpenConfig{}, err
+		}
+	}
+	a.st = next
+	return cloneFileOpenConfig(norm), nil
+}
+
+func (a *App) ResetFileOpenConfig() (state.FileOpenConfig, error) {
+	a.wait()
+	def := state.DefaultFileOpenConfig()
+	a.stMu.Lock()
+	defer a.stMu.Unlock()
+	next := a.st
+	next.FileOpen = cloneFileOpenConfig(def)
+	next.FileOpenSeeded = true
+	if a.statePath != "" {
+		if err := state.Save(a.statePath, next); err != nil {
+			return state.FileOpenConfig{}, err
+		}
+	}
+	a.st = next
+	return cloneFileOpenConfig(def), nil
+}
+
 func (a *App) ValidateDir(dir string) (string, error) {
 	cleaned := state.CleanDir(dir)
 	if cleaned == "" {
@@ -635,17 +702,55 @@ func (a *App) ResolvePaths(paneID string, candidates []string) []string {
 	return out
 }
 
-// OpenInEditor opens winPath in VS Code via the vscode://file/ protocol handler.
+var errNoAssociation = errors.New("no file association")
+
+type openPathError struct {
+	msg   string
+	cause error
+}
+
+func (e *openPathError) Error() string { return e.msg }
+func (e *openPathError) Unwrap() error { return e.cause }
+
+// OpenInEditor opens winPath using either VS Code or the Windows default application
+// according to the persisted FileOpenConfig, directory detection, and safety guardrails.
 func (a *App) OpenInEditor(winPath string, line, col int) error {
 	a.wait()
 	if strings.TrimSpace(winPath) == "" {
 		return errors.New("empty path")
 	}
+	cfg := a.currentFileOpenConfig()
+	isDir := a.statIsDirWithTimeout(winPath)
+	decision := filelink.ResolveOpenDecision(winPath, isDir, line, col, cfg)
+	if decision.Action == filelink.OpenActionBlocked {
+		return &openPathError{
+			msg:   fmt.Sprintf("为防止误运行，已拦截用系统默认程序打开：%s", winPath),
+			cause: filelink.ErrBlockedExecutable,
+		}
+	}
 	open := a.openURLFn
 	if open == nil {
 		open = openURL
 	}
-	return open(filelink.VSCodeURL(winPath, line, col))
+	if err := open(decision.Target); err != nil {
+		if decision.Action == filelink.OpenActionSystem {
+			if errors.Is(err, errNoAssociation) {
+				return &openPathError{
+					msg:   fmt.Sprintf("无法用系统默认程序打开（未关联默认应用）：%s", winPath),
+					cause: err,
+				}
+			}
+			return &openPathError{
+				msg:   fmt.Sprintf("无法用系统默认程序打开：%s", winPath),
+				cause: err,
+			}
+		}
+		return &openPathError{
+			msg:   fmt.Sprintf("无法用 VS Code 打开：%s", winPath),
+			cause: err,
+		}
+	}
+	return nil
 }
 
 func (a *App) now() time.Time {
@@ -689,6 +794,30 @@ func (a *App) statExistsWithTimeout(winPath string) bool {
 	select {
 	case ok := <-ch:
 		return ok
+	case <-timer.C:
+		return false
+	}
+}
+
+func (a *App) statIsDirWithTimeout(winPath string) bool {
+	stat := a.statFn
+	if stat == nil {
+		stat = statWinPath
+	}
+	timeout := a.statTimeout
+	if timeout <= 0 {
+		timeout = pathStatTimeout
+	}
+	ch := make(chan bool, 1)
+	go func() {
+		fi, err := stat(winPath)
+		ch <- (err == nil && fi != nil && fi.IsDir())
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case isDir := <-ch:
+		return isDir
 	case <-timer.C:
 		return false
 	}

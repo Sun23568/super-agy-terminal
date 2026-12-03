@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -933,7 +934,153 @@ func TestOpenInEditorBuildsVSCodeURLAndPropagatesError(t *testing.T) {
 
 	wantErr := errors.New("protocol not registered")
 	app.openURLFn = func(string) error { return wantErr }
-	if err := app.OpenInEditor(`D:\x`, 1, 0); !errors.Is(err, wantErr) {
+	err := app.OpenInEditor(`D:\x`, 1, 0)
+	if !errors.Is(err, wantErr) {
 		t.Fatalf("OpenInEditor error = %v, want %v", err, wantErr)
+	}
+	if err.Error() != `无法用 VS Code 打开：D:\x` {
+		t.Fatalf("OpenInEditor error msg = %q, want %q", err.Error(), `无法用 VS Code 打开：D:\x`)
+	}
+}
+
+func TestFileOpenConfigSeedSaveEmptyAndReset(t *testing.T) {
+	app, statePath := newReadyApp(t, state.State{}, nil)
+
+	// First call seeds defaults and persists FileOpenSeeded.
+	got := app.GetFileOpenConfig()
+	if got.DefaultMode != state.FileOpenVSCode || got.DirMode != state.FileOpenVSCode || len(got.Rules) == 0 {
+		t.Fatalf("seeded config = %#v, want defaults", got)
+	}
+	saved := state.Load(statePath)
+	if !saved.FileOpenSeeded {
+		t.Fatal("expected FileOpenSeeded=true after GetFileOpenConfig")
+	}
+
+	// Saving empty rules persists and does NOT re-seed on subsequent GetFileOpenConfig.
+	emptyRes, err := app.SaveFileOpenConfig(state.FileOpenConfig{
+		DefaultMode: state.FileOpenVSCode,
+		DirMode:     state.FileOpenSystem,
+		Rules:       []state.FileOpenRule{},
+	})
+	if err != nil {
+		t.Fatalf("SaveFileOpenConfig(empty) error: %v", err)
+	}
+	if emptyRes.Rules == nil || len(emptyRes.Rules) != 0 || emptyRes.DirMode != state.FileOpenSystem {
+		t.Fatalf("emptyRes = %#v", emptyRes)
+	}
+	reloaded := state.Load(statePath)
+	app2, _ := newReadyApp(t, reloaded, nil)
+	got2 := app2.GetFileOpenConfig()
+	if got2.Rules == nil || len(got2.Rules) != 0 || got2.DirMode != state.FileOpenSystem {
+		t.Fatalf("reloaded empty config = %#v, want empty rules preserved", got2)
+	}
+
+	// Rejecting protected ext as system does not overwrite persisted state.
+	if _, err := app.SaveFileOpenConfig(state.FileOpenConfig{
+		DefaultMode: state.FileOpenVSCode,
+		DirMode:     state.FileOpenVSCode,
+		Rules:       []state.FileOpenRule{{Ext: "ps1", Mode: state.FileOpenSystem}},
+	}); err == nil {
+		t.Fatal("expected SaveFileOpenConfig to reject ps1=system")
+	}
+
+	// Reset restores defaults.
+	resetCfg, err := app.ResetFileOpenConfig()
+	if err != nil {
+		t.Fatalf("ResetFileOpenConfig error: %v", err)
+	}
+	if resetCfg.DirMode != state.FileOpenVSCode || len(resetCfg.Rules) == 0 {
+		t.Fatalf("resetCfg = %#v, want defaults", resetCfg)
+	}
+}
+
+func TestOpenInEditorRoutingErrorsAndStatTimeout(t *testing.T) {
+	tmp := t.TempDir()
+	dirWin, _ := filelink.ToWindows(tmp, ".")
+
+	app, _ := newReadyApp(t, state.State{}, nil)
+	var opened []string
+	app.openURLFn = func(u string) error {
+		opened = append(opened, u)
+		return nil
+	}
+
+	// Default config: xlsx -> system raw path; dir -> vscode URL.
+	if err := app.OpenInEditor(`D:\docs\报告.xlsx`, 0, 0); err != nil {
+		t.Fatalf("open xlsx error: %v", err)
+	}
+	if err := app.OpenInEditor(dirWin, 0, 0); err != nil {
+		t.Fatalf("open dir error: %v", err)
+	}
+	wantDirURL := filelink.VSCodeURL(dirWin, 0, 0)
+	if !reflect.DeepEqual(opened, []string{`D:\docs\报告.xlsx`, wantDirURL}) {
+		t.Fatalf("opened = %#v", opened)
+	}
+
+	// Switch dirMode=system and defaultMode=system -> dir opens raw path, exe blocked, no-assoc formatted.
+	_, err := app.SaveFileOpenConfig(state.FileOpenConfig{
+		DefaultMode: state.FileOpenSystem,
+		DirMode:     state.FileOpenSystem,
+		Rules:       []state.FileOpenRule{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened = nil
+	if err := app.OpenInEditor(dirWin, 0, 0); err != nil {
+		t.Fatalf("open dir system error: %v", err)
+	}
+	if !reflect.DeepEqual(opened, []string{dirWin}) {
+		t.Fatalf("dir system opened = %#v, want [%q]", opened, dirWin)
+	}
+
+	// Executable blocked when resolved to system.
+	opened = nil
+	err = app.OpenInEditor(`D:\tool\installer.exe`, 0, 0)
+	if !errors.Is(err, filelink.ErrBlockedExecutable) {
+		t.Fatalf("exe err = %v, want ErrBlockedExecutable", err)
+	}
+	if err.Error() != `为防止误运行，已拦截用系统默认程序打开：D:\tool\installer.exe` {
+		t.Fatalf("exe err msg = %q", err.Error())
+	}
+	if len(opened) != 0 {
+		t.Fatalf("blocked exe should not invoke openURL, got %#v", opened)
+	}
+
+	// Generic system open failure vs SE_ERR_NOASSOC error message.
+	app.openURLFn = func(string) error { return errors.New("shell failed") }
+	err = app.OpenInEditor(`D:\docs\a.xlsx`, 0, 0)
+	if err == nil || err.Error() != `无法用系统默认程序打开：D:\docs\a.xlsx` {
+		t.Fatalf("generic system err = %v", err)
+	}
+
+	app.openURLFn = func(string) error { return fmt.Errorf("ShellExecuteW failed: %w", errNoAssociation) }
+	err = app.OpenInEditor(`D:\docs\a.xlsx`, 0, 0)
+	if err == nil || err.Error() != `无法用系统默认程序打开（未关联默认应用）：D:\docs\a.xlsx` {
+		t.Fatalf("no-assoc err = %v", err)
+	}
+
+	// Stat timeout falls back to file routing without hanging.
+	app.statTimeout = 25 * time.Millisecond
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	app.statFn = func(string) (os.FileInfo, error) {
+		<-block
+		return nil, nil
+	}
+	var lastTarget string
+	app.openURLFn = func(u string) error {
+		lastTarget = u
+		return nil
+	}
+	start := time.Now()
+	if err := app.OpenInEditor(`D:\slow\a.xlsx`, 0, 0); err != nil {
+		t.Fatalf("open on stat timeout error: %v", err)
+	}
+	if time.Since(start) > 300*time.Millisecond {
+		t.Fatalf("OpenInEditor hung on slow stat")
+	}
+	if lastTarget != `D:\slow\a.xlsx` {
+		t.Fatalf("lastTarget = %q, want raw xlsx path", lastTarget)
 	}
 }

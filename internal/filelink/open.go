@@ -71,12 +71,14 @@ func resolveMode(ext string, cfg state.FileOpenConfig) state.FileOpenMode {
 }
 
 // winExt extracts the normalized extension (lowercase, no leading dot) from a Windows path
-// without relying on the host OS path separator.
+// without relying on the host OS path separator. Trailing dots and spaces are stripped
+// because Win32 ShellExecuteW/CreateFile ignores them when resolving file extensions.
 func winExt(winPath string) string {
 	base := winPath
 	if idx := strings.LastIndexAny(base, `\/`); idx >= 0 {
 		base = base[idx+1:]
 	}
+	base = strings.TrimRight(base, ". ")
 	dot := strings.LastIndexByte(base, '.')
 	if dot < 0 || dot == len(base)-1 {
 		return ""

@@ -96,6 +96,24 @@ func TestResolveOpenDecision(t *testing.T) {
 			cfg:     allSystem,
 			want:    OpenDecision{Action: OpenActionSystem, Target: `D:\proj\Makefile`},
 		},
+		{
+			name:    "trailing dot on exe still triggers executable block",
+			winPath: `D:\tool\app.exe.`,
+			cfg:     allSystem,
+			want:    OpenDecision{Action: OpenActionBlocked, Target: `D:\tool\app.exe.`},
+		},
+		{
+			name:    "trailing dot and space on bat still forces vscode",
+			winPath: `D:\tool\run.bat . `,
+			cfg:     allSystem,
+			want:    OpenDecision{Action: OpenActionVSCode, Target: "vscode://file/D:/tool/run.bat%20.%20"},
+		},
+		{
+			name:    "trailing dot on xlsx still matches xlsx rule",
+			winPath: `D:\docs\report.xlsx.`,
+			cfg:     def,
+			want:    OpenDecision{Action: OpenActionSystem, Target: `D:\docs\report.xlsx.`},
+		},
 	}
 
 	for _, tc := range cases {

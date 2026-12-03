@@ -28,7 +28,13 @@ function createSegmentedToggle(
   leftLabel: string,
   rightLabel: string,
   onPick: (mode: FileOpenMode) => void,
-): { el: HTMLElement; setValue: (mode: FileOpenMode) => void; setDisabled: (disabled: boolean) => void } {
+): {
+  el: HTMLElement
+  leftBtn: HTMLButtonElement
+  rightBtn: HTMLButtonElement
+  setValue: (mode: FileOpenMode) => void
+  setDisabled: (disabled: boolean) => void
+} {
   const el = document.createElement('div')
   el.className = 'dir-picker-tabs file-open-seg'
   const leftBtn = button(leftLabel, 'dir-picker-tab', () => onPick('vscode'))
@@ -36,6 +42,8 @@ function createSegmentedToggle(
   el.append(leftBtn, rightBtn)
   return {
     el,
+    leftBtn,
+    rightBtn,
     setValue(mode: FileOpenMode) {
       leftBtn.classList.toggle('active', mode === 'vscode')
       rightBtn.classList.toggle('active', mode === 'system')
@@ -67,9 +75,11 @@ export class FileOpenSettings {
   private config: FileOpenConfig = { defaultMode: 'vscode', dirMode: 'vscode', rules: [] }
   private committed: FileOpenConfig = { defaultMode: 'vscode', dirMode: 'vscode', rules: [] }
   private reqSeq = 0
+  private saveSeq = 0
   private saveChain: Promise<void> = Promise.resolve()
   private loaded = false
   private loadFailed = false
+  private busy = false
   open = false
 
   constructor(
@@ -100,6 +110,7 @@ export class FileOpenSettings {
     title.textContent = '打开方式设置'
     const close = button('×', 'dir-picker-close', () => this.hide())
     close.setAttribute('aria-label', '关闭')
+    close.style.marginLeft = 'auto'
     head.append(title, close)
 
     const panel = document.createElement('div')
@@ -121,7 +132,7 @@ export class FileOpenSettings {
     defaultHint.textContent = '未命中下方后缀规则的普通文件使用此方式，带行号路径固定走 VS Code'
     defaultMeta.append(defaultLabel, defaultHint)
     this.defaultToggle = createSegmentedToggle('VS Code', '系统默认程序', (mode) => {
-      if (!this.loaded || this.config.defaultMode === mode) return
+      if (!this.canMutate() || this.config.defaultMode === mode) return
       this.commitConfig({ ...cloneConfig(this.config), defaultMode: mode })
     })
     defaultRow.append(defaultMeta, this.defaultToggle.el)
@@ -132,7 +143,7 @@ export class FileOpenSettings {
     dirLabel.className = 'file-open-row-label'
     dirLabel.textContent = '文件夹打开方式'
     this.dirToggle = createSegmentedToggle('VS Code', '资源管理器', (mode) => {
-      if (!this.loaded || this.config.dirMode === mode) return
+      if (!this.canMutate() || this.config.dirMode === mode) return
       this.commitConfig({ ...cloneConfig(this.config), dirMode: mode })
     })
     dirRow.append(dirLabel, this.dirToggle.el)
@@ -207,6 +218,7 @@ export class FileOpenSettings {
     this.open = true
     this.loaded = false
     this.loadFailed = false
+    this.busy = false
     this.addInput.value = ''
     this.filterInput.value = ''
     this.setError('')
@@ -217,10 +229,14 @@ export class FileOpenSettings {
     this.dialog.focus()
 
     const seq = ++this.reqSeq
-    api
-      .getFileOpenConfig()
+    this.saveChain
+      .catch(() => {})
+      .then(() => {
+        if (!this.open || seq !== this.reqSeq) return null
+        return api.getFileOpenConfig()
+      })
       .then((cfg) => {
-        if (!this.open || seq !== this.reqSeq) return
+        if (!cfg || !this.open || seq !== this.reqSeq) return
         this.config = cloneConfig(cfg)
         this.committed = cloneConfig(cfg)
         this.loaded = true
@@ -247,6 +263,10 @@ export class FileOpenSettings {
     this.onClose()
   }
 
+  private canMutate(): boolean {
+    return this.loaded && !this.loadFailed && !this.busy
+  }
+
   private setControlsDisabled(disabled: boolean) {
     this.defaultToggle.setDisabled(disabled)
     this.dirToggle.setDisabled(disabled)
@@ -270,6 +290,14 @@ export class FileOpenSettings {
 
   private renderList() {
     if (!this.loaded) return
+    const prevScroll = this.listEl.scrollTop
+    const active = document.activeElement as HTMLElement | null
+    const wasFocusedInList = Boolean(active && this.listEl.contains(active))
+    const prevExt = wasFocusedInList ? active?.getAttribute('data-ext') ?? null : null
+    const prevRole = wasFocusedInList ? active?.getAttribute('data-role') ?? null : null
+    const prevIdxAttr = wasFocusedInList ? active?.getAttribute('data-idx') ?? null : null
+    const prevIdx = prevIdxAttr !== null ? Number(prevIdxAttr) : -1
+
     this.listEl.replaceChildren()
     const visible = filterRules(this.config.rules, this.filterInput.value)
     if (visible.length === 0) {
@@ -280,16 +308,25 @@ export class FileOpenSettings {
           ? '暂无后缀规则，所有普通文件将按上方默认打开方式打开'
           : '未找到匹配的后缀'
       this.listEl.append(empty)
+      this.listEl.scrollTop = prevScroll
+      if (wasFocusedInList) {
+        this.addInput.focus()
+      }
       return
     }
-    for (const rule of visible) {
+
+    let exactFocusTarget: HTMLElement | null = null
+    const fallbackDelButtons: HTMLButtonElement[] = []
+
+    for (let i = 0; i < visible.length; i++) {
+      const rule = visible[i]
       const row = document.createElement('div')
       row.className = 'file-open-rule-item'
       const extEl = document.createElement('span')
       extEl.className = 'file-open-ext'
       extEl.textContent = `.${rule.ext}`
       const seg = createSegmentedToggle('VS Code', '系统默认程序', (mode) => {
-        if (!this.loaded || rule.mode === mode) return
+        if (!this.canMutate() || rule.mode === mode) return
         const res = setRuleMode(this.config.rules, rule.ext, mode)
         if (res.error) {
           this.setError(res.error)
@@ -298,18 +335,50 @@ export class FileOpenSettings {
         this.commitConfig({ ...cloneConfig(this.config), rules: res.rules })
       })
       seg.setValue(rule.mode)
+      seg.setDisabled(this.busy)
+      seg.leftBtn.setAttribute('data-ext', rule.ext)
+      seg.leftBtn.setAttribute('data-role', 'vscode')
+      seg.leftBtn.setAttribute('data-idx', String(i))
+      seg.rightBtn.setAttribute('data-ext', rule.ext)
+      seg.rightBtn.setAttribute('data-role', 'system')
+      seg.rightBtn.setAttribute('data-idx', String(i))
+
       const del = button('删除', 'file-open-del', () => {
-        if (!this.loaded) return
+        if (!this.canMutate()) return
         const nextRules = removeRule(this.config.rules, rule.ext)
         this.commitConfig({ ...cloneConfig(this.config), rules: nextRules })
       })
+      del.disabled = this.busy
+      del.setAttribute('data-ext', rule.ext)
+      del.setAttribute('data-role', 'delete')
+      del.setAttribute('data-idx', String(i))
+      fallbackDelButtons.push(del)
+
+      if (wasFocusedInList && prevExt === rule.ext) {
+        if (prevRole === 'vscode') exactFocusTarget = seg.leftBtn
+        else if (prevRole === 'system') exactFocusTarget = seg.rightBtn
+        else if (prevRole === 'delete') exactFocusTarget = del
+      }
+
       row.append(extEl, seg.el, del)
       this.listEl.append(row)
+    }
+
+    this.listEl.scrollTop = prevScroll
+    if (wasFocusedInList) {
+      if (exactFocusTarget) {
+        exactFocusTarget.focus()
+      } else if (fallbackDelButtons.length > 0) {
+        const clamped = Math.max(0, Math.min(prevIdx >= 0 ? prevIdx : 0, fallbackDelButtons.length - 1))
+        fallbackDelButtons[clamped].focus()
+      } else {
+        this.addInput.focus()
+      }
     }
   }
 
   private submitAdd() {
-    if (!this.loaded || this.loadFailed) return
+    if (!this.canMutate()) return
     const res = addRules(this.config.rules, this.addInput.value, this.addMode)
     if (res.error) {
       this.setError(res.error)
@@ -324,19 +393,21 @@ export class FileOpenSettings {
     this.config = cloneConfig(next)
     this.renderAll()
     const payload = cloneConfig(next)
+    const openSeq = this.reqSeq
+    const mutationSeq = ++this.saveSeq
     this.saveChain = this.saveChain
       .catch(() => {})
       .then(async () => {
         try {
           const saved = await api.saveFileOpenConfig(payload)
           this.committed = cloneConfig(saved)
-          this.config = cloneConfig(saved)
-          if (this.open && this.loaded) {
+          if (this.open && this.loaded && openSeq === this.reqSeq && mutationSeq === this.saveSeq) {
+            this.config = cloneConfig(saved)
             this.renderAll()
           }
         } catch (err) {
-          this.config = cloneConfig(this.committed)
-          if (this.open && this.loaded) {
+          if (this.open && this.loaded && openSeq === this.reqSeq && mutationSeq === this.saveSeq) {
+            this.config = cloneConfig(this.committed)
             this.renderAll()
             this.setError(`保存失败：${formatError(err)}`)
           }
@@ -345,24 +416,35 @@ export class FileOpenSettings {
   }
 
   private resetDefaults() {
-    if (!this.loaded || this.loadFailed) return
+    if (!this.canMutate()) return
     this.setError('')
+    this.busy = true
+    this.setControlsDisabled(true)
+    this.renderList()
+    const openSeq = this.reqSeq
+    const mutationSeq = ++this.saveSeq
     this.saveChain = this.saveChain
       .catch(() => {})
       .then(async () => {
         try {
           const resetCfg = await api.resetFileOpenConfig()
           this.committed = cloneConfig(resetCfg)
-          this.config = cloneConfig(resetCfg)
-          if (this.open && this.loaded) {
+          if (this.open && this.loaded && openSeq === this.reqSeq && mutationSeq === this.saveSeq) {
+            this.config = cloneConfig(resetCfg)
             this.filterInput.value = ''
-            this.renderAll()
           }
         } catch (err) {
-          this.config = cloneConfig(this.committed)
-          if (this.open && this.loaded) {
-            this.renderAll()
+          if (this.open && this.loaded && openSeq === this.reqSeq && mutationSeq === this.saveSeq) {
+            this.config = cloneConfig(this.committed)
             this.setError(`恢复默认失败：${formatError(err)}`)
+          }
+        } finally {
+          if (openSeq === this.reqSeq) {
+            this.busy = false
+            if (this.open && this.loaded) {
+              this.setControlsDisabled(false)
+              this.renderAll()
+            }
           }
         }
       })

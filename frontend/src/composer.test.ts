@@ -355,4 +355,111 @@ describe('Composer clipboard images', () => {
     composer.paneClosed('p2')
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview-2')
   })
+
+  test('blocks hide() while sending and does not restore draft if paneClosed races with rejected send', async () => {
+    let rejectSend!: (err: Error) => void
+    const send = vi.fn(
+      () =>
+        new Promise<boolean>((_r, rej) => {
+          rejectSend = rej
+        }),
+    )
+    const { composer, input, strip } = await setupComposer(send)
+    composer.show('p1')
+    input.value = 'hello'
+    input.dispatchEvent(makePasteEvent('', new Blob([new Uint8Array([1, 2])], { type: 'image/png' })))
+    await flush()
+
+    // Trigger submit (stays pending).
+    input.dispatchEvent({
+      type: 'keydown',
+      key: 'Enter',
+      ctrlKey: true,
+      shiftKey: false,
+      altKey: false,
+      isComposing: false,
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    })
+
+    // hide() while sending must be ignored so modal cannot leak read-only state to another pane.
+    composer.hide()
+    expect(composer.open).toBe(true)
+    expect(composer.paneId).toBe('p1')
+
+    // Pane exits while send is in flight, then send rejects.
+    composer.paneClosed('p1')
+    expect(composer.open).toBe(false)
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview-1')
+
+    rejectSend(new Error('no such pane'))
+    await flush()
+
+    // Reopening on p1 must not revive the closed pane's draft or revoked preview URL.
+    composer.show('p1')
+    expect(input.value).toBe('')
+    expect(strip.querySelectorAll('.composer-chip')).toHaveLength(0)
+  })
+
+  test('tracks pendingPastes to guard rapid Ctrl+Enter and enforce attachment cap upfront', async () => {
+    const resolvers: Array<(v: { winPath: string; wslPath: string; size: number }) => void> = []
+    saveClipboardImage.mockImplementation(
+      () =>
+        new Promise((res) => {
+          resolvers.push(res)
+        }),
+    )
+    const send = vi.fn(async () => true)
+    const { composer, input, strip, toast } = await setupComposer(send)
+    composer.show('p1')
+    input.value = 'check screenshot'
+
+    // Start pasting a large image (IPC still pending).
+    input.dispatchEvent(makePasteEvent('', new Blob([new Uint8Array([1, 2])], { type: 'image/png' })))
+    await flush()
+    expect(saveClipboardImage).toHaveBeenCalledTimes(1)
+
+    // Rapid Ctrl+Enter while image save is in flight must not send text-only and drop the image.
+    input.dispatchEvent({
+      type: 'keydown',
+      key: 'Enter',
+      ctrlKey: true,
+      shiftKey: false,
+      altKey: false,
+      isComposing: false,
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    })
+    await flush()
+    expect(send).not.toHaveBeenCalled()
+    expect(toast).toHaveBeenCalledWith('图片正在保存，请稍候')
+
+    // Fire 10 more rapid pastes while the first is still pending -> total allowed in-flight is MAX_COMPOSER_ATTACHMENTS (10).
+    for (let i = 0; i < MAX_COMPOSER_ATTACHMENTS; i++) {
+      input.dispatchEvent(makePasteEvent('', new Blob([new Uint8Array([1, 2])], { type: 'image/png' })))
+    }
+    await flush()
+    expect(saveClipboardImage).toHaveBeenCalledTimes(MAX_COMPOSER_ATTACHMENTS)
+    expect(toast).toHaveBeenCalledWith(`单次最多附加 ${MAX_COMPOSER_ATTACHMENTS} 张图片`)
+
+    // Resolve all pending saves; attachment strip shows 10 items and submit now succeeds.
+    resolvers.forEach((resolve, idx) =>
+      resolve({ winPath: `C:\\clip\\c-${idx}.png`, wslPath: `/mnt/c/clip/c-${idx}.png`, size: 2 }),
+    )
+    await flush()
+    expect(strip.querySelectorAll('.composer-chip')).toHaveLength(MAX_COMPOSER_ATTACHMENTS)
+
+    input.dispatchEvent({
+      type: 'keydown',
+      key: 'Enter',
+      ctrlKey: true,
+      shiftKey: false,
+      altKey: false,
+      isComposing: false,
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    })
+    await flush()
+    expect(send).toHaveBeenCalledTimes(1)
+  })
 })

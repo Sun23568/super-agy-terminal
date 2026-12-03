@@ -26,6 +26,9 @@ export class Composer {
   private drafts = new Map<string, ComposerDraft>()
   private attachments: ComposerAttachment[] = []
   private attSeq = 0
+  private pendingPastes = 0
+  private sendSeq = 0
+  private activeSendPaneId: string | null = null
   paneId: string | null = null
   open = false
   private sending = false
@@ -131,7 +134,7 @@ export class Composer {
 
   /** Closes the box and keeps the current text and attachments as the pane's draft. */
   hide() {
-    if (!this.open) return
+    if (!this.open || this.sending) return
     if (this.paneId) {
       const text = this.input.value
       if (text || this.attachments.length > 0) {
@@ -147,6 +150,11 @@ export class Composer {
 
   /** Pane exited: drop its draft, revoke preview URLs, and close the box if it targets that pane. */
   paneClosed(paneId: string) {
+    if (this.activeSendPaneId === paneId) {
+      this.sendSeq++
+      this.activeSendPaneId = null
+      this.setSendingState(false)
+    }
     const saved = this.drafts.get(paneId)
     if (saved) {
       this.revokeAttachments(saved.attachments)
@@ -240,11 +248,12 @@ export class Composer {
       this.opts.toast('图片超过 20 MB 上限，未粘贴')
       return
     }
-    if (this.attachments.length >= MAX_COMPOSER_ATTACHMENTS) {
+    if (this.attachments.length + this.pendingPastes >= MAX_COMPOSER_ATTACHMENTS) {
       this.opts.toast(`单次最多附加 ${MAX_COMPOSER_ATTACHMENTS} 张图片`)
       return
     }
 
+    this.pendingPastes++
     let saved: { winPath: string; wslPath: string; size: number }
     try {
       const b64 = await blobToBase64(file)
@@ -252,6 +261,8 @@ export class Composer {
     } catch (err) {
       this.opts.toast(`粘贴图片失败：${err instanceof Error ? err.message : String(err)}`)
       return
+    } finally {
+      this.pendingPastes = Math.max(0, this.pendingPastes - 1)
     }
 
     if (!this.open || this.paneId !== targetId || this.sending) return
@@ -281,16 +292,24 @@ export class Composer {
 
   private async submit() {
     const id = this.paneId
+    if (!id || this.sending) return
+    if (this.pendingPastes > 0) {
+      this.opts.toast('图片正在保存，请稍候')
+      return
+    }
     const text = this.input.value
     const attachments = [...this.attachments]
-    if (!id || !canSubmitDraft({ text, attachments }) || this.sending) return
+    if (!canSubmitDraft({ text, attachments })) return
 
     // Keep text and draft attachments until the send succeeds.
+    const sendId = ++this.sendSeq
+    this.activeSendPaneId = id
     this.setSendingState(true)
     let ok = false
     try {
       ok = await this.opts.send(id, text, attachments)
     } catch (err) {
+      if (this.sendSeq !== sendId) return
       this.opts.toast(`发送失败：${err instanceof Error ? err.message : String(err)}`)
       if (this.open && this.paneId === id) {
         this.input.focus()
@@ -299,8 +318,12 @@ export class Composer {
       }
       return
     } finally {
-      this.setSendingState(false)
+      if (this.sendSeq === sendId) {
+        this.activeSendPaneId = null
+        this.setSendingState(false)
+      }
     }
+    if (this.sendSeq !== sendId) return
     if (!ok) {
       this.opts.toast('格子已关闭')
       this.paneClosed(id)

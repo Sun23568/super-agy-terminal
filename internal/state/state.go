@@ -2,6 +2,7 @@ package state
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,177 @@ import (
 
 // MaxRecentDirs is the default maximum number of persisted recent directories.
 const MaxRecentDirs = 30
+
+// FileOpenMode defines how a terminal file or directory link is opened.
+type FileOpenMode string
+
+const (
+	FileOpenVSCode FileOpenMode = "vscode"
+	FileOpenSystem FileOpenMode = "system"
+)
+
+// FileOpenRule binds a normalized extension (lowercase, no leading dot) to an open mode.
+type FileOpenRule struct {
+	Ext  string       `json:"ext"`
+	Mode FileOpenMode `json:"mode"`
+}
+
+// FileOpenConfig stores user preferences for opening terminal links.
+type FileOpenConfig struct {
+	DefaultMode FileOpenMode   `json:"defaultMode"`
+	DirMode     FileOpenMode   `json:"dirMode"`
+	Rules       []FileOpenRule `json:"rules"`
+}
+
+var defaultSystemOpenExts = []string{
+	// Office & WPS
+	"xls", "xlsx", "xlsm", "xlsb", "doc", "docx", "ppt", "pptx", "wps", "et", "dps",
+	// PDF
+	"pdf",
+	// Images
+	"png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff", "heic",
+	// Audio & Video
+	"mp3", "wav", "flac", "m4a", "mp4", "mkv", "avi", "mov", "webm",
+}
+
+var scriptProtectedExts = map[string]struct{}{
+	"bat": {}, "cmd": {}, "ps1": {}, "psm1": {}, "psd1": {},
+	"vbs": {}, "vbe": {}, "js": {}, "jse": {}, "wsf": {},
+	"wsh": {}, "hta": {}, "reg": {}, "sh": {},
+}
+
+var executableBlockedExts = map[string]struct{}{
+	"exe": {}, "msi": {}, "msp": {}, "com": {}, "scr": {}, "pif": {},
+	"cpl": {}, "msc": {}, "lnk": {}, "url": {}, "inf": {}, "jar": {},
+}
+
+// DefaultFileOpenConfig returns a fresh copy of the pre-seeded file open configuration.
+func DefaultFileOpenConfig() FileOpenConfig {
+	rules := make([]FileOpenRule, len(defaultSystemOpenExts))
+	for i, ext := range defaultSystemOpenExts {
+		rules[i] = FileOpenRule{Ext: ext, Mode: FileOpenSystem}
+	}
+	return FileOpenConfig{
+		DefaultMode: FileOpenVSCode,
+		DirMode:     FileOpenVSCode,
+		Rules:       rules,
+	}
+}
+
+// NormalizeExt trims whitespace, strips a single leading dot, lowercases, and validates ^[a-z0-9]{1,16}$.
+func NormalizeExt(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, ".")
+	s = strings.ToLower(s)
+	if len(s) == 0 || len(s) > 16 {
+		return "", false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return "", false
+		}
+	}
+	return s, true
+}
+
+// IsScriptProtectedExt reports whether ext must always open in VS Code instead of executing via OS shell.
+func IsScriptProtectedExt(ext string) bool {
+	norm, ok := NormalizeExt(ext)
+	if !ok {
+		return false
+	}
+	_, found := scriptProtectedExts[norm]
+	return found
+}
+
+// IsExecutableBlockedExt reports whether ext is blocked from launching via OS shell.
+func IsExecutableBlockedExt(ext string) bool {
+	norm, ok := NormalizeExt(ext)
+	if !ok {
+		return false
+	}
+	_, found := executableBlockedExts[norm]
+	return found
+}
+
+// IsProtectedExt reports whether ext is protected from being set to system default launch.
+func IsProtectedExt(ext string) bool {
+	return IsScriptProtectedExt(ext) || IsExecutableBlockedExt(ext)
+}
+
+func isValidFileOpenMode(m FileOpenMode) bool {
+	return m == FileOpenVSCode || m == FileOpenSystem
+}
+
+// NormalizeFileOpenConfig strictly validates and normalizes cfg before saving.
+func NormalizeFileOpenConfig(cfg FileOpenConfig) (FileOpenConfig, error) {
+	if !isValidFileOpenMode(cfg.DefaultMode) {
+		return FileOpenConfig{}, fmt.Errorf("无效的默认打开方式：%q", cfg.DefaultMode)
+	}
+	if !isValidFileOpenMode(cfg.DirMode) {
+		return FileOpenConfig{}, fmt.Errorf("无效的文件夹打开方式：%q", cfg.DirMode)
+	}
+	rules := make([]FileOpenRule, 0, len(cfg.Rules))
+	idxByExt := make(map[string]int, len(cfg.Rules))
+	for _, r := range cfg.Rules {
+		ext, ok := NormalizeExt(r.Ext)
+		if !ok {
+			return FileOpenConfig{}, fmt.Errorf("无效的文件后缀：%q", r.Ext)
+		}
+		if !isValidFileOpenMode(r.Mode) {
+			return FileOpenConfig{}, fmt.Errorf("无效的打开方式：%q", r.Mode)
+		}
+		if r.Mode == FileOpenSystem && IsProtectedExt(ext) {
+			return FileOpenConfig{}, fmt.Errorf("后缀 .%s 受安全保护，无法设为系统默认程序", ext)
+		}
+		if idx, exists := idxByExt[ext]; exists {
+			rules[idx].Mode = r.Mode
+		} else {
+			idxByExt[ext] = len(rules)
+			rules = append(rules, FileOpenRule{Ext: ext, Mode: r.Mode})
+		}
+	}
+	return FileOpenConfig{
+		DefaultMode: cfg.DefaultMode,
+		DirMode:     cfg.DirMode,
+		Rules:       rules,
+	}, nil
+}
+
+// SanitizeLoadedFileOpenConfig safely normalizes persisted config, falling back invalid fields.
+func SanitizeLoadedFileOpenConfig(cfg FileOpenConfig) FileOpenConfig {
+	defMode := cfg.DefaultMode
+	if !isValidFileOpenMode(defMode) {
+		defMode = FileOpenVSCode
+	}
+	dirMode := cfg.DirMode
+	if !isValidFileOpenMode(dirMode) {
+		dirMode = FileOpenVSCode
+	}
+	rules := make([]FileOpenRule, 0, len(cfg.Rules))
+	idxByExt := make(map[string]int, len(cfg.Rules))
+	for _, r := range cfg.Rules {
+		ext, ok := NormalizeExt(r.Ext)
+		if !ok || !isValidFileOpenMode(r.Mode) {
+			continue
+		}
+		if r.Mode == FileOpenSystem && IsProtectedExt(ext) {
+			continue
+		}
+		if idx, exists := idxByExt[ext]; exists {
+			rules[idx].Mode = r.Mode
+		} else {
+			idxByExt[ext] = len(rules)
+			rules = append(rules, FileOpenRule{Ext: ext, Mode: r.Mode})
+		}
+	}
+	return FileOpenConfig{
+		DefaultMode: defMode,
+		DirMode:     dirMode,
+		Rules:       rules,
+	}
+}
 
 // Snippet represents a saved prompt snippet.
 type Snippet struct {
@@ -24,11 +196,13 @@ var DefaultSnippets = []Snippet{
 }
 
 type State struct {
-	LastDir           string    `json:"lastDir"`
-	RecentDirs        []string  `json:"recentDirs,omitempty"`
-	SeededFromHistory bool      `json:"seededFromHistory,omitempty"`
-	Snippets          []Snippet `json:"snippets"`
-	SnippetsSeeded    bool      `json:"snippetsSeeded,omitempty"`
+	LastDir           string         `json:"lastDir"`
+	RecentDirs        []string       `json:"recentDirs,omitempty"`
+	SeededFromHistory bool           `json:"seededFromHistory,omitempty"`
+	Snippets          []Snippet      `json:"snippets"`
+	SnippetsSeeded    bool           `json:"snippetsSeeded,omitempty"`
+	FileOpen          FileOpenConfig `json:"fileOpen,omitempty"`
+	FileOpenSeeded    bool           `json:"fileOpenSeeded,omitempty"`
 }
 
 func Load(path string) State {

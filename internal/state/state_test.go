@@ -209,3 +209,101 @@ func TestLegacyStateWithoutSnippets(t *testing.T) {
 		t.Fatalf("Load() = %#v, want %#v", reloaded, want)
 	}
 }
+
+func TestDefaultFileOpenConfigAndNormalize(t *testing.T) {
+	def := DefaultFileOpenConfig()
+	if def.DefaultMode != FileOpenVSCode || def.DirMode != FileOpenVSCode {
+		t.Fatalf("defaults = (%q, %q), want (vscode, vscode)", def.DefaultMode, def.DirMode)
+	}
+	wantSystem := []string{
+		"xls", "xlsx", "xlsm", "xlsb", "doc", "docx", "ppt", "pptx", "wps", "et", "dps",
+		"pdf",
+		"png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff", "heic",
+		"mp3", "wav", "flac", "m4a", "mp4", "mkv", "avi", "mov", "webm",
+	}
+	got := map[string]FileOpenMode{}
+	for _, r := range def.Rules {
+		got[r.Ext] = r.Mode
+	}
+	for _, ext := range wantSystem {
+		if got[ext] != FileOpenSystem {
+			t.Fatalf("default rule %q = %q, want system", ext, got[ext])
+		}
+	}
+	for _, ext := range []string{"csv", "md", "txt", "html", "svg", "xml"} {
+		if _, ok := got[ext]; ok {
+			t.Fatalf("borderline ext %q should not be pre-seeded as rule", ext)
+		}
+	}
+
+	// Normalize deduplicates (last wins), strips leading dot, lowercases.
+	norm, err := NormalizeFileOpenConfig(FileOpenConfig{
+		DefaultMode: FileOpenSystem,
+		DirMode:     FileOpenVSCode,
+		Rules: []FileOpenRule{
+			{Ext: " .CSV ", Mode: FileOpenVSCode},
+			{Ext: "csv", Mode: FileOpenSystem},
+			{Ext: ".MD", Mode: FileOpenVSCode},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NormalizeFileOpenConfig error: %v", err)
+	}
+	wantRules := []FileOpenRule{
+		{Ext: "csv", Mode: FileOpenSystem},
+		{Ext: "md", Mode: FileOpenVSCode},
+	}
+	if !reflect.DeepEqual(norm.Rules, wantRules) {
+		t.Fatalf("Rules = %#v, want %#v", norm.Rules, wantRules)
+	}
+
+	// Empty rules slice normalizes to non-nil empty slice.
+	emptyCfg, err := NormalizeFileOpenConfig(FileOpenConfig{DefaultMode: FileOpenVSCode, DirMode: FileOpenVSCode})
+	if err != nil || emptyCfg.Rules == nil || len(emptyCfg.Rules) != 0 {
+		t.Fatalf("empty rules = (%#v, %v), want non-nil empty slice", emptyCfg.Rules, err)
+	}
+
+	// Rejects invalid ext, invalid mode, and protected ext set to system.
+	for _, bad := range []FileOpenConfig{
+		{DefaultMode: "invalid", DirMode: FileOpenVSCode},
+		{DefaultMode: FileOpenVSCode, DirMode: "invalid"},
+		{DefaultMode: FileOpenVSCode, DirMode: FileOpenVSCode, Rules: []FileOpenRule{{Ext: "a/b", Mode: FileOpenSystem}}},
+		{DefaultMode: FileOpenVSCode, DirMode: FileOpenVSCode, Rules: []FileOpenRule{{Ext: "ps1", Mode: FileOpenSystem}}},
+		{DefaultMode: FileOpenVSCode, DirMode: FileOpenVSCode, Rules: []FileOpenRule{{Ext: ".EXE", Mode: FileOpenSystem}}},
+		{DefaultMode: FileOpenVSCode, DirMode: FileOpenVSCode, Rules: []FileOpenRule{{Ext: "xlsx", Mode: "other"}}},
+	} {
+		if _, err := NormalizeFileOpenConfig(bad); err == nil {
+			t.Fatalf("expected error for %#v", bad)
+		}
+	}
+
+	// Protected ext with vscode mode is allowed.
+	if _, err := NormalizeFileOpenConfig(FileOpenConfig{
+		DefaultMode: FileOpenVSCode,
+		DirMode:     FileOpenVSCode,
+		Rules:       []FileOpenRule{{Ext: "ps1", Mode: FileOpenVSCode}},
+	}); err != nil {
+		t.Fatalf("protected ext with vscode mode should succeed: %v", err)
+	}
+}
+
+func TestSanitizeLoadedFileOpenConfig(t *testing.T) {
+	got := SanitizeLoadedFileOpenConfig(FileOpenConfig{
+		DefaultMode: "corrupt",
+		DirMode:     "",
+		Rules: []FileOpenRule{
+			{Ext: ".XLSX", Mode: FileOpenSystem},
+			{Ext: "bad ext", Mode: FileOpenSystem},
+			{Ext: "ps1", Mode: FileOpenSystem},
+			{Ext: "exe", Mode: FileOpenSystem},
+			{Ext: "md", Mode: "unknown"},
+		},
+	})
+	if got.DefaultMode != FileOpenVSCode || got.DirMode != FileOpenVSCode {
+		t.Fatalf("sanitized modes = (%q, %q), want (vscode, vscode)", got.DefaultMode, got.DirMode)
+	}
+	want := []FileOpenRule{{Ext: "xlsx", Mode: FileOpenSystem}}
+	if !reflect.DeepEqual(got.Rules, want) {
+		t.Fatalf("sanitized rules = %#v, want %#v", got.Rules, want)
+	}
+}

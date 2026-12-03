@@ -9,6 +9,7 @@ import { SnippetPalette } from './snippet-palette'
 import { Composer } from './composer'
 import { FileOpenSettings } from './file-open-settings'
 import { formatDropped } from './drop-paths'
+import { pasteClipboardToPane } from './clipboard-paste'
 import { FONT_DEFAULT } from './font'
 import { sendPaneText } from './send-text'
 import { STATUS_ENABLED, clearUnread, onTick, titleSummary } from './status'
@@ -462,8 +463,16 @@ async function copySelection() {
 }
 
 async function paste() {
-  const text = await navigator.clipboard.readText()
-  if (focused && text) views.get(focused)?.term.paste(text)
+  await pasteClipboardToPane({
+    targetId: focused,
+    getPane: (id) => {
+      const v = views.get(id)
+      return v ? { mode: v.info.mode, term: v.term } : undefined
+    },
+    clipboard: navigator.clipboard,
+    saveClipboardImage: (mimeType, dataBase64) => api.saveClipboardImage(mimeType, dataBase64),
+    toast: (msg, kind) => toast(msg, kind),
+  })
 }
 
 // ---------- snippets & composer ----------

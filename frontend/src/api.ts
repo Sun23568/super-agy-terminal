@@ -15,6 +15,7 @@ export type Snippet = { title: string; text: string }
 export type FileOpenMode = 'vscode' | 'system'
 export type FileOpenRule = { ext: string; mode: FileOpenMode }
 export type FileOpenConfig = { defaultMode: FileOpenMode; dirMode: FileOpenMode; rules: FileOpenRule[] }
+export type SavedClipboardImage = { winPath: string; wslPath: string; size: number }
 
 declare global {
   interface Window {
@@ -49,6 +50,8 @@ export const api = {
   refreshGit: (id: string): Promise<void> => app().RefreshGit(id),
   resolvePaths: (paneId: string, candidates: string[]): Promise<string[]> => app().ResolvePaths(paneId, candidates),
   openInEditor: (path: string, line: number, col: number): Promise<void> => app().OpenInEditor(path, line, col),
+  saveClipboardImage: (mimeType: string, dataBase64: string): Promise<SavedClipboardImage> =>
+    app().SaveClipboardImage(mimeType, dataBase64),
 }
 
 export function onEvent<T>(name: string, cb: (payload: T) => void) {

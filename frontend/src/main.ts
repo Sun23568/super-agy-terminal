@@ -7,6 +7,7 @@ import { HistoryPanel } from './history-panel'
 import { DirPicker } from './dir-picker'
 import { SnippetPalette } from './snippet-palette'
 import { Composer } from './composer'
+import { FileOpenSettings } from './file-open-settings'
 import { formatDropped } from './drop-paths'
 import { FONT_DEFAULT } from './font'
 import { sendPaneText } from './send-text'
@@ -59,6 +60,16 @@ const composer = new Composer({
   },
 })
 document.body.append(composer.el)
+const fileOpenSettings = new FileOpenSettings(
+  () => {
+    main.inert = true
+  },
+  () => {
+    main.inert = false
+    focusPane(focused)
+  },
+)
+document.body.append(fileOpenSettings.el)
 
 // ---------- rendering ----------
 
@@ -315,7 +326,7 @@ function clearDrop() {
 // ---------- file drop ----------
 
 function anyModalOpen(): boolean {
-  return dirPicker.open || snippetPalette.open || composer.open
+  return dirPicker.open || snippetPalette.open || composer.open || fileOpenSettings.open
 }
 
 function isFileDrag(e: DragEvent): boolean {
@@ -405,6 +416,7 @@ function showMenu(id: string, x: number, y: number) {
   item('多行输入', 'Ctrl+Shift+I', () => openComposer())
   item(zoomed === id ? '还原' : '放大', 'Ctrl+Shift+Enter', () => toggleZoom())
   item('恢复默认字号', 'Ctrl+Shift+0', () => v.setFontSize(FONT_DEFAULT))
+  item('打开方式设置', 'Ctrl+Shift+,', () => openFileOpenSettings())
   const sw = document.createElement('div')
   sw.className = 'swatches'
   for (const c of palette) {
@@ -421,7 +433,7 @@ function showMenu(id: string, x: number, y: number) {
   item('关闭', 'Ctrl+Shift+W', () => closePane(id))
   menu.classList.remove('hidden')
   const w = Math.max(240, menu.offsetWidth + 8)
-  const h = Math.max(370, menu.offsetHeight + 8)
+  const h = Math.max(400, menu.offsetHeight + 8)
   menu.style.left = `${Math.max(0, Math.min(x, window.innerWidth - w))}px`
   menu.style.top = `${Math.max(0, Math.min(y, window.innerHeight - h))}px`
 }
@@ -494,15 +506,24 @@ function openComposer() {
   composer.show(focused)
 }
 
+function openFileOpenSettings() {
+  if (history.open) history.hide()
+  fileOpenSettings.show()
+}
+
 function onAction(a: Action) {
   if (dirPicker.open && !isModalAllowedAction(a)) return
-  // Palette and composer only react to their own toggle key.
+  // Palette, composer, and settings only react to their own toggle key.
   if (snippetPalette.open) {
     if (a === 'palette') snippetPalette.hide()
     return
   }
   if (composer.open) {
     if (a === 'composer') composer.hide()
+    return
+  }
+  if (fileOpenSettings.open) {
+    if (a === 'openSettings') fileOpenSettings.hide()
     return
   }
   switch (a) {
@@ -523,6 +544,7 @@ function onAction(a: Action) {
     case 'paste': return paste()
     case 'palette': return openPalette()
     case 'composer': return openComposer()
+    case 'openSettings': return openFileOpenSettings()
     case 'fontUp':
     case 'fontDown':
     case 'fontReset': {
@@ -540,7 +562,15 @@ function onAction(a: Action) {
 window.addEventListener(
   'keydown',
   (e) => {
-    const modal = dirPicker.open ? dirPicker.el : snippetPalette.open ? snippetPalette.el : composer.open ? composer.el : null
+    const modal = dirPicker.open
+      ? dirPicker.el
+      : snippetPalette.open
+        ? snippetPalette.el
+        : composer.open
+          ? composer.el
+          : fileOpenSettings.open
+            ? fileOpenSettings.el
+            : null
     if (modal) {
       if (e.key === 'Escape') {
         if (e.isComposing) return // let Esc cancel IME composition first
@@ -548,7 +578,8 @@ window.addEventListener(
         e.stopPropagation()
         if (dirPicker.open) dirPicker.hide()
         else if (snippetPalette.open) snippetPalette.escape()
-        else composer.hide()
+        else if (composer.open) composer.hide()
+        else fileOpenSettings.hide()
         return
       }
       const inPicker = e.target instanceof globalThis.Node && modal.contains(e.target)

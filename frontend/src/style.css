@@ -135,3 +135,21 @@ body.resizing-col, body.resizing-col * { cursor: row-resize !important; user-sel
 .composer-input:focus { border-color: #666; }
 .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .toast.info { background: #2d3748; border: 1px solid #4a5568; }
+
+/* file open settings modal (reuses .dir-picker look) */
+.file-open-settings { width: 580px; max-height: 78vh; }
+.file-open-panel { gap: 12px; }
+.file-open-basics { display: flex; flex-direction: column; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid #2c2c2c; }
+.file-open-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.file-open-row-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.file-open-row-label { font-size: 13px; font-weight: bold; color: #eee; }
+.file-open-seg { flex: 0 0 auto; margin-left: 0; }
+.file-open-rules-section { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+.file-open-section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.file-open-filter { width: 190px; padding: 5px 8px; font-size: 12px; }
+.file-open-list { min-height: 180px; max-height: 300px; }
+.file-open-rule-item { display: flex; align-items: center; gap: 10px; padding: 6px 10px; background: #242424; border-radius: 4px; }
+.file-open-ext { flex: 1; min-width: 0; font-family: Consolas, "Microsoft YaHei UI", monospace; font-size: 13px; color: #eee; }
+.file-open-del { flex: 0 0 auto; background: #333; color: #ddd; border: 1px solid #444; border-radius: 3px; padding: 3px 8px; font: inherit; font-size: 11px; cursor: pointer; }
+.file-open-del:hover { background: #9b2c2c; border-color: #9b2c2c; color: #fff; }
+.file-open-foot { padding-top: 8px; border-top: 1px solid #2c2c2c; }

@@ -1,14 +1,31 @@
 import { api } from './api'
+import { MAX_CLIPBOARD_IMAGE_BYTES, blobToBase64 } from './clipboard-paste'
+import {
+  MAX_COMPOSER_ATTACHMENTS,
+  canSubmitDraft,
+  extractPasteEventImage,
+  type ComposerAttachment,
+  type ComposerDraft,
+} from './composer-model'
 import { titleFromText } from './snippet-model'
 import { trapTab } from './snippet-palette'
+
+function basenameOf(p: string): string {
+  const parts = p.split(/[\\/]/)
+  return parts[parts.length - 1] || p
+}
 
 /** Ctrl+Shift+I: multi-line input box anchored to the bottom of a pane. */
 export class Composer {
   readonly el: HTMLElement
   private box: HTMLElement
   private input: HTMLTextAreaElement
+  private attachmentsEl: HTMLElement
   private saveBtn: HTMLButtonElement
-  private drafts = new Map<string, string>()
+  private sendBtn: HTMLButtonElement
+  private drafts = new Map<string, ComposerDraft>()
+  private attachments: ComposerAttachment[] = []
+  private attSeq = 0
   paneId: string | null = null
   open = false
   private sending = false
@@ -17,7 +34,7 @@ export class Composer {
   constructor(
     private opts: {
       rectOf: (paneId: string) => DOMRect | null
-      send: (paneId: string, text: string) => Promise<boolean>
+      send: (paneId: string, text: string, attachments: ComposerAttachment[]) => Promise<boolean>
       toast: (msg: string, kind?: 'error' | 'info') => void
       onOpen: () => void
       onClose: () => void
@@ -48,7 +65,7 @@ export class Composer {
 
     this.input = document.createElement('textarea')
     this.input.className = 'composer-input'
-    this.input.placeholder = '输入多行内容，Ctrl+Enter 发送，Esc 关闭（草稿会保留）'
+    this.input.placeholder = '输入多行内容，支持粘贴图片，Ctrl+Enter 发送，Esc 关闭（草稿会保留）'
     this.input.spellcheck = false
     this.input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey && !e.isComposing) {
@@ -57,6 +74,16 @@ export class Composer {
         void this.submit()
       }
     })
+    this.input.addEventListener('paste', (e) => {
+      const img = extractPasteEventImage(e.clipboardData)
+      if (!img) return
+      e.preventDefault()
+      if (this.sending) return
+      void this.attachPastedImage(img.mimeType, img.file)
+    })
+
+    this.attachmentsEl = document.createElement('div')
+    this.attachmentsEl.className = 'composer-attachments hidden'
 
     const bar = document.createElement('div')
     bar.className = 'composer-bar'
@@ -68,17 +95,17 @@ export class Composer {
     this.saveBtn.className = 'dir-picker-btn'
     this.saveBtn.textContent = '存为指令'
     this.saveBtn.onclick = () => void this.saveAsSnippet()
-    const send = document.createElement('button')
-    send.type = 'button'
-    send.className = 'dir-picker-btn primary'
-    send.textContent = '发送'
-    send.onclick = () => void this.submit()
+    this.sendBtn = document.createElement('button')
+    this.sendBtn.type = 'button'
+    this.sendBtn.className = 'dir-picker-btn primary'
+    this.sendBtn.textContent = '发送'
+    this.sendBtn.onclick = () => void this.submit()
     const btns = document.createElement('div')
     btns.className = 'snippet-btns'
-    btns.append(this.saveBtn, send)
+    btns.append(this.saveBtn, this.sendBtn)
     bar.append(hint, btns)
 
-    this.box.append(this.input, bar)
+    this.box.append(this.input, this.attachmentsEl, bar)
     this.el.append(this.box)
     window.addEventListener('resize', () => this.position())
   }
@@ -91,7 +118,10 @@ export class Composer {
     if (this.open) return
     this.paneId = paneId
     this.open = true
-    this.input.value = this.drafts.get(paneId) ?? ''
+    const draft = this.drafts.get(paneId)
+    this.input.value = draft?.text ?? ''
+    this.attachments = draft ? [...draft.attachments] : []
+    this.renderAttachments()
     this.el.classList.remove('hidden')
     this.position()
     this.opts.onOpen()
@@ -99,21 +129,33 @@ export class Composer {
     this.input.setSelectionRange(this.input.value.length, this.input.value.length)
   }
 
-  /** Closes the box and keeps the current text as the pane's draft. */
+  /** Closes the box and keeps the current text and attachments as the pane's draft. */
   hide() {
     if (!this.open) return
     if (this.paneId) {
       const text = this.input.value
-      if (text) this.drafts.set(this.paneId, text)
-      else this.drafts.delete(this.paneId)
+      if (text || this.attachments.length > 0) {
+        this.drafts.set(this.paneId, { text, attachments: [...this.attachments] })
+      } else {
+        this.drafts.delete(this.paneId)
+      }
     }
+    this.attachments = []
+    this.renderAttachments()
     this.close()
   }
 
-  /** Pane exited: drop its draft and close the box if it targets that pane. */
+  /** Pane exited: drop its draft, revoke preview URLs, and close the box if it targets that pane. */
   paneClosed(paneId: string) {
-    this.drafts.delete(paneId)
+    const saved = this.drafts.get(paneId)
+    if (saved) {
+      this.revokeAttachments(saved.attachments)
+      this.drafts.delete(paneId)
+    }
     if (this.open && this.paneId === paneId) {
+      this.revokeAttachments(this.attachments)
+      this.attachments = []
+      this.renderAttachments()
       this.input.value = ''
       this.close()
     }
@@ -137,32 +179,138 @@ export class Composer {
     this.box.style.maxHeight = `${Math.max(120, r.height - margin * 2)}px`
   }
 
+  private revokeAttachments(list: ComposerAttachment[]) {
+    for (const att of list) {
+      if (att.previewUrl) URL.revokeObjectURL(att.previewUrl)
+    }
+  }
+
+  private renderAttachments() {
+    this.attachmentsEl.replaceChildren()
+    if (this.attachments.length === 0) {
+      this.attachmentsEl.classList.add('hidden')
+      return
+    }
+    this.attachmentsEl.classList.remove('hidden')
+    for (const att of this.attachments) {
+      const chip = document.createElement('div')
+      chip.className = 'composer-chip'
+      chip.title = att.name
+
+      const thumb = document.createElement('img')
+      thumb.className = 'composer-thumb'
+      thumb.src = att.previewUrl
+      thumb.alt = att.name
+
+      const label = document.createElement('span')
+      label.className = 'composer-chip-name'
+      label.textContent = att.name
+
+      const remove = document.createElement('button')
+      remove.type = 'button'
+      remove.className = 'composer-chip-remove'
+      remove.textContent = '×'
+      remove.title = '移除图片'
+      remove.disabled = this.sending
+      remove.onclick = (e) => {
+        e.stopPropagation()
+        if (this.sending) return
+        this.removeAttachment(att.id)
+      }
+
+      chip.append(thumb, label, remove)
+      this.attachmentsEl.append(chip)
+    }
+  }
+
+  private removeAttachment(id: string) {
+    const idx = this.attachments.findIndex((a) => a.id === id)
+    if (idx === -1) return
+    const [removed] = this.attachments.splice(idx, 1)
+    if (removed.previewUrl) URL.revokeObjectURL(removed.previewUrl)
+    this.renderAttachments()
+    if (this.open) this.input.focus()
+  }
+
+  private async attachPastedImage(mimeType: string, file: Blob) {
+    const targetId = this.paneId
+    if (!targetId || !this.open || this.sending) return
+    if (file.size <= 0) return
+    if (file.size > MAX_CLIPBOARD_IMAGE_BYTES) {
+      this.opts.toast('图片超过 20 MB 上限，未粘贴')
+      return
+    }
+    if (this.attachments.length >= MAX_COMPOSER_ATTACHMENTS) {
+      this.opts.toast(`单次最多附加 ${MAX_COMPOSER_ATTACHMENTS} 张图片`)
+      return
+    }
+
+    let saved: { winPath: string; wslPath: string; size: number }
+    try {
+      const b64 = await blobToBase64(file)
+      saved = await api.saveClipboardImage(mimeType, b64)
+    } catch (err) {
+      this.opts.toast(`粘贴图片失败：${err instanceof Error ? err.message : String(err)}`)
+      return
+    }
+
+    if (!this.open || this.paneId !== targetId || this.sending) return
+    if (this.attachments.length >= MAX_COMPOSER_ATTACHMENTS) {
+      this.opts.toast(`单次最多附加 ${MAX_COMPOSER_ATTACHMENTS} 张图片`)
+      return
+    }
+
+    const att: ComposerAttachment = {
+      id: `att-${++this.attSeq}`,
+      winPath: saved.winPath,
+      wslPath: saved.wslPath,
+      previewUrl: URL.createObjectURL(file),
+      name: basenameOf(saved.winPath),
+      size: saved.size,
+    }
+    this.attachments.push(att)
+    this.renderAttachments()
+  }
+
+  private setSendingState(sending: boolean) {
+    this.sending = sending
+    this.input.readOnly = sending
+    this.sendBtn.disabled = sending
+    this.renderAttachments()
+  }
+
   private async submit() {
     const id = this.paneId
     const text = this.input.value
-    if (!id || !text.trim() || this.sending) return
-    // Keep text and draft until the send succeeds.
-    this.sending = true
-    this.input.readOnly = true
+    const attachments = [...this.attachments]
+    if (!id || !canSubmitDraft({ text, attachments }) || this.sending) return
+
+    // Keep text and draft attachments until the send succeeds.
+    this.setSendingState(true)
     let ok = false
     try {
-      ok = await this.opts.send(id, text)
+      ok = await this.opts.send(id, text, attachments)
     } catch (err) {
       this.opts.toast(`发送失败：${err instanceof Error ? err.message : String(err)}`)
-      if (this.open && this.paneId === id) this.input.focus()
-      else this.drafts.set(id, text)
+      if (this.open && this.paneId === id) {
+        this.input.focus()
+      } else {
+        this.drafts.set(id, { text, attachments })
+      }
       return
     } finally {
-      this.sending = false
-      this.input.readOnly = false
+      this.setSendingState(false)
     }
     if (!ok) {
       this.opts.toast('格子已关闭')
       this.paneClosed(id)
       return
     }
+    this.revokeAttachments(attachments)
     this.drafts.delete(id)
     if (this.open && this.paneId === id) {
+      this.attachments = []
+      this.renderAttachments()
       this.input.value = ''
       this.close()
     }
@@ -172,7 +320,7 @@ export class Composer {
     if (this.saving) return
     const text = this.input.value
     if (!text.trim()) {
-      this.opts.toast('内容为空，没有保存')
+      this.opts.toast(this.attachments.length > 0 ? '仅支持将文字内容存为指令' : '内容为空，没有保存')
       return
     }
     this.saving = true

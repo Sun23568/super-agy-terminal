@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
-import { SUBMIT_DELAY, sendPaneText, type SendTarget } from './send-text'
+import { IMAGE_PASTE_GAP, SUBMIT_DELAY, sendPaneComposerMessage, sendPaneText, type SendTarget } from './send-text'
+import { AGY_IMAGE_PASTE_SUFFIX } from './clipboard-paste'
 import {
   MIN_ALERT_RUN,
   STATUS_ENABLED,
@@ -153,5 +154,118 @@ describe('sendPaneText', () => {
     await vi.advanceTimersByTimeAsync(SUBMIT_DELAY)
     await assertion
     expect(target.getStatus().armed).toBe(true)
+  })
+})
+
+describe('sendPaneComposerMessage', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  test('pastes each agy image sequentially with gap, then text, then Enter', async () => {
+    const events: string[] = []
+    const writePane = vi.fn(async (_id: string, data: string) => {
+      events.push(`write:${JSON.stringify(data)}`)
+    })
+    const views = new Map<string, SendTarget>()
+    const { target } = makeFakePane('p1', writePane, events)
+    views.set('p1', target)
+
+    const p = sendPaneComposerMessage(views, writePane, 'p1', 'agy', '看看这两张图', [
+      { winPath: 'C:\\clip\\a.png', wslPath: '/mnt/c/clip/a.png' },
+      { winPath: 'C:\\clip\\b.png', wslPath: '/mnt/c/clip/b.png' },
+    ])
+
+    expect(events).toEqual([
+      `paste:/mnt/c/clip/a.png${AGY_IMAGE_PASTE_SUFFIX}`,
+      'recordKey:false',
+      `write:${JSON.stringify(`/mnt/c/clip/a.png${AGY_IMAGE_PASTE_SUFFIX}`)}`,
+    ])
+
+    await vi.advanceTimersByTimeAsync(IMAGE_PASTE_GAP)
+    expect(events.filter((e) => e.startsWith('paste:'))).toEqual([
+      `paste:/mnt/c/clip/a.png${AGY_IMAGE_PASTE_SUFFIX}`,
+      `paste:/mnt/c/clip/b.png${AGY_IMAGE_PASTE_SUFFIX}`,
+    ])
+
+    await vi.advanceTimersByTimeAsync(IMAGE_PASTE_GAP)
+    expect(events.filter((e) => e.startsWith('paste:'))).toEqual([
+      `paste:/mnt/c/clip/a.png${AGY_IMAGE_PASTE_SUFFIX}`,
+      `paste:/mnt/c/clip/b.png${AGY_IMAGE_PASTE_SUFFIX}`,
+      'paste:看看这两张图',
+    ])
+
+    await vi.advanceTimersByTimeAsync(SUBMIT_DELAY)
+    await expect(p).resolves.toBe(true)
+    expect(events[events.length - 1]).toBe('write:"\\r"')
+    expect(target.getStatus().armed).toBe(true)
+  })
+
+  test('sends agy image-only message without pasting empty text', async () => {
+    const events: string[] = []
+    const writePane = vi.fn(async (_id: string, data: string) => {
+      events.push(`write:${JSON.stringify(data)}`)
+    })
+    const views = new Map<string, SendTarget>()
+    const { target } = makeFakePane('p1', writePane, events)
+    views.set('p1', target)
+
+    const p = sendPaneComposerMessage(views, writePane, 'p1', 'agy', '', [
+      { winPath: 'C:\\clip\\a.png', wslPath: '/mnt/c/clip/a.png' },
+    ])
+
+    await vi.advanceTimersByTimeAsync(SUBMIT_DELAY)
+    await expect(p).resolves.toBe(true)
+    expect(events.filter((e) => e.startsWith('paste:'))).toEqual([
+      `paste:/mnt/c/clip/a.png${AGY_IMAGE_PASTE_SUFFIX}`,
+    ])
+    expect(events[events.length - 1]).toBe('write:"\\r"')
+  })
+
+  test('aborts remaining agy pastes and Enter if pane closes mid-sequence', async () => {
+    const events: string[] = []
+    const writePane = vi.fn(async (_id: string, data: string) => {
+      events.push(`write:${JSON.stringify(data)}`)
+    })
+    const views = new Map<string, SendTarget>()
+    const { target } = makeFakePane('p1', writePane, events)
+    views.set('p1', target)
+
+    const p = sendPaneComposerMessage(views, writePane, 'p1', 'agy', 'hi', [
+      { winPath: 'C:\\clip\\a.png', wslPath: '/mnt/c/clip/a.png' },
+      { winPath: 'C:\\clip\\b.png', wslPath: '/mnt/c/clip/b.png' },
+    ])
+    views.delete('p1')
+
+    await vi.advanceTimersByTimeAsync(IMAGE_PASTE_GAP * 2 + SUBMIT_DELAY)
+    await expect(p).resolves.toBe(false)
+    expect(events.filter((e) => e.startsWith('paste:'))).toEqual([
+      `paste:/mnt/c/clip/a.png${AGY_IMAGE_PASTE_SUFFIX}`,
+    ])
+    expect(events).not.toContain('write:"\\r"')
+  })
+
+  test('combines Windows paths and text for plain cmd pane', async () => {
+    const events: string[] = []
+    const writePane = vi.fn(async (_id: string, data: string) => {
+      events.push(`write:${JSON.stringify(data)}`)
+    })
+    const views = new Map<string, SendTarget>()
+    const { target } = makeFakePane('p1', writePane, events)
+    views.set('p1', target)
+
+    const p = sendPaneComposerMessage(views, writePane, 'p1', 'plain', '--flag', [
+      { winPath: 'C:\\My Clip\\a.png', wslPath: '/mnt/c/My Clip/a.png' },
+    ])
+
+    await vi.advanceTimersByTimeAsync(SUBMIT_DELAY)
+    await expect(p).resolves.toBe(true)
+    expect(events.filter((e) => e.startsWith('paste:'))).toEqual(['paste:"C:\\My Clip\\a.png" --flag'])
+    expect(events[events.length - 1]).toBe('write:"\\r"')
   })
 })

@@ -15,6 +15,8 @@ export type Snippet = { title: string; text: string }
 export type FileOpenMode = 'vscode' | 'system'
 export type FileOpenRule = { ext: string; mode: FileOpenMode }
 export type FileOpenConfig = { defaultMode: FileOpenMode; dirMode: FileOpenMode; rules: FileOpenRule[] }
+export type { GitWorktreeItem, GitWorktreeList, PaneGitPayload } from './git-branch'
+import type { GitWorktreeList } from './git-branch'
 
 declare global {
   interface Window {
@@ -47,6 +49,8 @@ export const api = {
   palette: (): Promise<string[]> => app().Palette(),
   flashTaskbar: (): Promise<void> => app().FlashTaskbar(),
   refreshGit: (id: string): Promise<void> => app().RefreshGit(id),
+  listGitWorktrees: (id: string): Promise<GitWorktreeList> => app().ListGitWorktrees(id),
+  selectGitWorktree: (id: string, gitDir: string): Promise<void> => app().SelectGitWorktree(id, gitDir),
   resolvePaths: (paneId: string, candidates: string[]): Promise<string[]> => app().ResolvePaths(paneId, candidates),
   openInEditor: (path: string, line: number, col: number): Promise<void> => app().OpenInEditor(path, line, col),
 }

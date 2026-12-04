@@ -1,5 +1,6 @@
 import './style.css'
-import { api, onEvent, type HistoryRecord, type Mode, type PaneInfo } from './api'
+import { api, onEvent, type HistoryRecord, type Mode, type PaneGitPayload, type PaneInfo } from './api'
+import { shouldRefreshGitOnStatusTransition, worktreeLabel } from './git-branch'
 import { bindKeys, isModalAllowedAction, type Action } from './keys'
 import { leaves, movePane, neighbor, removePane, setRatio, splitPane, type Node, type Path, type Side } from './layout'
 import { PaneView } from './pane-view'
@@ -175,6 +176,7 @@ function tickStatus() {
   const windowActive = document.hasFocus()
   let notified = false
   for (const v of views.values()) {
+    const prevStatus = v.status.status
     const { state, notify } = onTick(v.status, {
       now,
       mode: v.info.mode,
@@ -182,7 +184,12 @@ function tickStatus() {
       windowActive,
       screenText: () => v.screenText(),
     })
-    if (state !== v.status) v.setStatus(state)
+    if (state !== v.status) {
+      v.setStatus(state)
+      if (shouldRefreshGitOnStatusTransition(prevStatus, state.status)) {
+        api.refreshGit(v.id).catch(() => {})
+      }
+    }
     if (notify) {
       notified = true
       v.flash()
@@ -196,6 +203,9 @@ if (STATUS_ENABLED) {
   setInterval(tickStatus, 500)
   window.addEventListener('focus', clearFocusedUnread)
 }
+window.addEventListener('focus', () => {
+  if (focused) api.refreshGit(focused).catch(() => {})
+})
 
 function addView(info: PaneInfo, dir: 'row' | 'col') {
   if (exitedEarly.delete(info.id)) {
@@ -209,6 +219,7 @@ function addView(info: PaneInfo, dir: 'row' | 'col') {
       if (focused !== id) focusPane(id)
     },
     onContextMenu: showMenu,
+    onBranchClick: (id, anchor) => void showWorktreeMenu(id, anchor),
     onToast: (msg) => toast(msg),
   })
   setupDrag(v)
@@ -272,6 +283,7 @@ function onExit(id: string) {
     return
   }
   composer.paneClosed(id)
+  if (wtMenuPaneId === id) hideWtMenu()
   const next = root ? neighbor(root, id, 'left') ?? neighbor(root, id, 'up') ?? neighbor(root, id, 'right') ?? neighbor(root, id, 'down') : null
   v.dispose()
   views.delete(id)
@@ -385,12 +397,99 @@ window.runtime.OnFileDrop((x: number, y: number, paths: string[]) => {
 const menu = document.createElement('div')
 menu.className = 'menu hidden'
 document.body.append(menu)
+const wtMenu = document.createElement('div')
+wtMenu.className = 'menu wt-menu hidden'
+document.body.append(wtMenu)
+let wtMenuPaneId: string | null = null
+let wtMenuReq = 0
+
+function hideWtMenu() {
+  wtMenuReq++
+  wtMenuPaneId = null
+  wtMenu.classList.add('hidden')
+}
+
 window.addEventListener('mousedown', (e) => {
-  if (!menu.contains(e.target as globalThis.Node)) menu.classList.add('hidden')
+  const target = e.target as globalThis.Node
+  if (!menu.contains(target)) menu.classList.add('hidden')
+  if (!wtMenu.contains(target)) hideWtMenu()
 })
 window.addEventListener('contextmenu', (e) => e.preventDefault())
 
+async function showWorktreeMenu(id: string, anchor: HTMLElement) {
+  menu.classList.add('hidden')
+  if (wtMenuPaneId === id && !wtMenu.classList.contains('hidden')) {
+    hideWtMenu()
+    return
+  }
+  const reqId = ++wtMenuReq
+  let list
+  try {
+    list = await api.listGitWorktrees(id)
+  } catch (err) {
+    if (reqId !== wtMenuReq) return
+    toast(`读取 worktree 列表失败：${errorText(err)}`)
+    api.refreshGit(id).catch(() => {})
+    return
+  }
+  if (reqId !== wtMenuReq || !views.has(id)) return
+  if (!list || list.items.length === 0) {
+    hideWtMenu()
+    api.refreshGit(id).catch(() => {})
+    return
+  }
+
+  wtMenu.replaceChildren()
+  const addRow = (checked: boolean, label: string, right: string, title: string, onPick: () => void) => {
+    const el = document.createElement('div')
+    el.className = checked ? 'menu-item wt-item active' : 'menu-item wt-item'
+    el.title = title
+    const checkEl = document.createElement('span')
+    checkEl.className = 'wt-check'
+    checkEl.textContent = checked ? '✓' : ''
+    const labelEl = document.createElement('span')
+    labelEl.className = 'wt-label'
+    labelEl.textContent = label
+    const branchEl = document.createElement('span')
+    branchEl.className = 'wt-branch'
+    branchEl.textContent = right
+    el.append(checkEl, labelEl, branchEl)
+    el.onclick = () => {
+      hideWtMenu()
+      onPick()
+    }
+    wtMenu.append(el)
+  }
+
+  if (list.canAuto) {
+    addRow(list.mode === 'auto', '自动跟踪', '对话联动', '自动跟踪该格子对话当前操作的 worktree', () => {
+      api.selectGitWorktree(id, '').catch((err) => toast(`恢复自动跟踪失败：${errorText(err)}`))
+      focusPane(focused)
+    })
+    const sep = document.createElement('div')
+    sep.className = 'menu-sep'
+    wtMenu.append(sep)
+  }
+
+  for (const item of list.items) {
+    const checked = list.mode === 'manual' ? item.active : !list.canAuto && item.active
+    addRow(checked, worktreeLabel(item), item.branch || 'detached', item.path, () => {
+      api.selectGitWorktree(id, item.gitDir).catch((err) => toast(`切换 worktree 失败：${errorText(err)}`))
+      focusPane(focused)
+    })
+  }
+
+  wtMenuPaneId = id
+  wtMenu.classList.remove('hidden')
+  const rect = anchor.getBoundingClientRect()
+  const w = Math.max(240, wtMenu.offsetWidth + 8)
+  const h = Math.max(80, wtMenu.offsetHeight + 8)
+  wtMenu.style.left = `${Math.max(4, Math.min(rect.left, window.innerWidth - w))}px`
+  wtMenu.style.top = `${Math.max(4, Math.min(rect.bottom + 2, window.innerHeight - h))}px`
+}
+
 function showMenu(id: string, x: number, y: number) {
+  hideWtMenu()
   focusPane(id)
   const v = views.get(id)!
   menu.replaceChildren()
@@ -597,6 +696,13 @@ window.addEventListener(
       }
       return
     }
+    if (e.key === 'Escape' && !wtMenu.classList.contains('hidden')) {
+      e.preventDefault()
+      e.stopPropagation()
+      hideWtMenu()
+      focusPane(focused)
+      return
+    }
     if (e.key === 'Escape' && history.open) history.hide()
   },
   true,
@@ -611,7 +717,7 @@ onEvent<{ id: string; data: string }>('pane:data', ({ id, data }) => {
 })
 onEvent<{ id: string }>('pane:exit', ({ id }) => onExit(id))
 onEvent<{ id: string; convId: string }>('pane:conv', ({ id, convId }) => views.get(id)?.update({ convId }))
-onEvent<{ id: string; branch: string }>('pane:git', ({ id, branch }) => views.get(id)?.setBranch(branch))
+onEvent<PaneGitPayload>('pane:git', (payload) => views.get(payload.id)?.setBranch(payload))
 onEvent<{ id: string; message: string }>('pane:alert', ({ id, message }) => {
   const v = id ? views.get(id) : undefined
   if (v) v.alert(message)

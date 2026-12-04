@@ -1,7 +1,8 @@
 import { Terminal, type IDisposable } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
-import { api, b64ToBytes, type PaneInfo } from './api'
+import { api, b64ToBytes, type PaneGitPayload, type PaneInfo } from './api'
+import { formatBranchDisplay } from './git-branch'
 import { actionFor } from './keys'
 import { FONT_DEFAULT, accumulateWheel, clampFont, wheelDeltaPx } from './font'
 import { STATUS_ENABLED, initialStatus, onKey, onOutput, type StatusState } from './status'
@@ -10,6 +11,7 @@ import { createPaneLinks } from './pane-links'
 export type PaneHooks = {
   onFocus: (id: string) => void
   onContextMenu: (id: string, x: number, y: number) => void
+  onBranchClick?: (id: string, anchor: HTMLElement) => void
   onToast?: (msg: string) => void
 }
 
@@ -123,6 +125,21 @@ export class PaneView {
       e.preventDefault()
       this.hooks.onContextMenu(this.id, e.clientX, e.clientY)
     })
+    this.branchEl.addEventListener('mousedown', (e) => {
+      if (!this.branchEl.classList.contains('clickable')) return
+      e.stopPropagation()
+      this.hooks.onFocus(this.id)
+    })
+    this.branchEl.addEventListener('dragstart', (e) => {
+      if (!this.branchEl.classList.contains('clickable')) return
+      e.preventDefault()
+      e.stopPropagation()
+    })
+    this.branchEl.addEventListener('click', (e) => {
+      if (!this.branchEl.classList.contains('clickable')) return
+      e.stopPropagation()
+      this.hooks.onBranchClick?.(this.id, this.branchEl)
+    })
     this.alertEl.addEventListener('click', (e) => {
       e.stopPropagation()
       window.alert(this.alertEl.title)
@@ -196,17 +213,15 @@ export class PaneView {
     this.render()
   }
 
-  setBranch(branch: string) {
-    const b = branch.trim()
-    if (b) {
-      this.branchEl.textContent = `⎇ ${b}`
-      this.branchEl.title = b
-      this.branchEl.classList.remove('hidden')
-    } else {
-      this.branchEl.textContent = ''
-      this.branchEl.title = ''
-      this.branchEl.classList.add('hidden')
-    }
+  setBranch(payload: string | PaneGitPayload) {
+    const normalized: PaneGitPayload = typeof payload === 'string' ? { id: this.id, branch: payload } : payload
+    const d = formatBranchDisplay(normalized)
+    this.branchEl.textContent = d.text
+    this.branchEl.title = d.title
+    this.branchEl.classList.toggle('hidden', !d.visible)
+    this.branchEl.classList.toggle('clickable', d.clickable)
+    this.branchEl.classList.toggle('worktree', d.isWorktree)
+    this.branchEl.classList.toggle('manual', d.manual)
   }
 
   alert(msg: string) {

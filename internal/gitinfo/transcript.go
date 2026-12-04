@@ -157,12 +157,9 @@ func analyzeRunCommand(cmd, mainRoot string, worktrees []Worktree, currentGitDir
 		return currentGitDir
 	}
 
-	// 1. Worktree removal/cleanup commands clear active worktree rather than entering it.
-	if removedGD, isPrune, isRemove := detectWorktreeRemoval(tokens, mainRoot, worktrees); isRemove {
-		if isPrune {
-			return ""
-		}
-		if currentGitDir != "" && (removedGD == "" || SameGitDir(removedGD, currentGitDir)) {
+	// 1. Worktree removal/cleanup commands clear active worktree only when targeting it.
+	if removedGD, isRemove := detectWorktreeRemoval(tokens, mainRoot, worktrees); isRemove {
+		if currentGitDir != "" && removedGD != "" && SameGitDir(removedGD, currentGitDir) {
 			return ""
 		}
 		return currentGitDir
@@ -205,7 +202,7 @@ func analyzeRunCommand(cmd, mainRoot string, worktrees []Worktree, currentGitDir
 	return currentGitDir
 }
 
-func detectWorktreeRemoval(tokens []string, mainRoot string, worktrees []Worktree) (removedGD string, isPrune bool, isRemove bool) {
+func detectWorktreeRemoval(tokens []string, mainRoot string, worktrees []Worktree) (removedGD string, isRemove bool) {
 	for _, sub := range splitSubcommands(tokens) {
 		if len(sub) == 0 {
 			continue
@@ -216,7 +213,7 @@ func detectWorktreeRemoval(tokens []string, mainRoot string, worktrees []Worktre
 			if subCmd == "worktree" && len(rest) > 0 {
 				action := strings.ToLower(rest[0])
 				if action == "prune" {
-					return "", true, true
+					return "", true
 				}
 				if action == "remove" {
 					for _, arg := range rest[1:] {
@@ -224,10 +221,10 @@ func detectWorktreeRemoval(tokens []string, mainRoot string, worktrees []Worktre
 							continue
 						}
 						if gd, isMain, ok := MatchWorktreePath(arg, mainRoot, worktrees); ok && !isMain {
-							return gd, false, true
+							return gd, true
 						}
 					}
-					return "", false, true
+					return "", true
 				}
 			}
 		}
@@ -242,13 +239,13 @@ func detectWorktreeRemoval(tokens []string, mainRoot string, worktrees []Worktre
 				}
 				if hasRecursive {
 					if gd, isMain, ok := MatchWorktreePath(arg, mainRoot, worktrees); ok && !isMain {
-						return gd, false, true
+						return gd, true
 					}
 				}
 			}
 		}
 	}
-	return "", false, false
+	return "", false
 }
 
 func detectDirectedWorktree(tokens []string, mainRoot string, worktrees []Worktree) (string, bool) {

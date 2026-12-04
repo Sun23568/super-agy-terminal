@@ -37,6 +37,7 @@ const (
 )
 
 type gitCacheEntry struct {
+	gen          uint64
 	dir          string
 	gitDir       string
 	mode         string // "auto" (default) or "manual"
@@ -89,11 +90,12 @@ type App struct {
 	startErr  error
 	ready     chan struct{} // closed when startup finished; bindings wait on it
 
-	emitFn          func(event string, payload any)
-	findGitDirFn    func(dir string) (string, error)
-	readBranchFn    func(gitDir string) (string, error)
-	listWorktreesFn func(dir string) (string, []gitinfo.Worktree, error)
-	brainRoot       string
+	emitFn             func(event string, payload any)
+	findGitDirFn       func(dir string) (string, error)
+	readBranchFn       func(gitDir string) (string, error)
+	listWorktreesFn    func(dir string) (string, []gitinfo.Worktree, error)
+	updateTranscriptFn func(st *gitinfo.TranscriptState, convID, transcriptPath, mainRoot string, worktrees []gitinfo.Worktree) (string, error)
+	brainRoot          string
 	headRetryDelay  time.Duration
 	gitTimeout      time.Duration
 	gitMu           sync.Mutex
@@ -559,16 +561,37 @@ func (a *App) ListGitWorktrees(paneID string) (GitWorktreeList, error) {
 	if !ok {
 		return GitWorktreeList{}, pane.ErrNoSuchPane
 	}
+
+	a.gitMu.Lock()
+	cached := a.gitCache[paneID]
+	a.gitMu.Unlock()
+
+	mode := normalizeGitMode(cached.mode)
+	pinned := cached.pinnedGitDir
+	tracker := cached.tracker
+
 	timeout := a.effectiveGitTimeout()
 	type listRes struct {
-		startup string
-		items   []gitinfo.Worktree
-		err     error
+		startup  string
+		items    []gitinfo.Worktree
+		detected string
+		err      error
 	}
 	ch := make(chan listRes, 1)
 	go func() {
 		st, items, err := a.listWorktrees(p.Dir)
-		ch <- listRes{startup: st, items: items, err: err}
+		if err != nil {
+			ch <- listRes{err: err}
+			return
+		}
+		detected := tracker.DetectedGitDir
+		if mode == "auto" && hasLinkedWorktrees(items) && p.Mode == string(pane.ModeAgy) && strings.TrimSpace(p.ConvID) != "" {
+			mainRoot := mainWorktreePath(items)
+			if d, _ := a.updateTranscript(&tracker, p.ConvID, a.transcriptPath(p.ConvID), mainRoot, items); d != "" || tracker.DetectedGitDir == "" {
+				detected = tracker.DetectedGitDir
+			}
+		}
+		ch <- listRes{startup: st, items: items, detected: detected}
 	}()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
@@ -582,21 +605,7 @@ func (a *App) ListGitWorktrees(paneID string) (GitWorktreeList, error) {
 		return GitWorktreeList{}, res.err
 	}
 
-	a.gitMu.Lock()
-	cached := a.gitCache[paneID]
-	a.gitMu.Unlock()
-
-	mode := normalizeGitMode(cached.mode)
-	pinned := cached.pinnedGitDir
-	tracker := cached.tracker
-
-	hasLinked := hasLinkedWorktrees(res.items)
-	if mode == "auto" && hasLinked && p.Mode == string(pane.ModeAgy) && strings.TrimSpace(p.ConvID) != "" {
-		mainRoot := mainWorktreePath(res.items)
-		_, _ = gitinfo.UpdateTranscriptWorktree(&tracker, p.ConvID, a.transcriptPath(p.ConvID), mainRoot, res.items)
-	}
-
-	activeGitDir, effectiveMode, _ := resolveActiveWorktree(res.startup, res.items, mode, pinned, tracker.DetectedGitDir)
+	activeGitDir, effectiveMode, _ := resolveActiveWorktree(res.startup, res.items, mode, pinned, res.detected)
 
 	outItems := make([]GitWorktreeItem, 0, len(res.items))
 	for _, wt := range res.items {
@@ -632,6 +641,7 @@ func (a *App) SelectGitWorktree(paneID string, gitDir string) error {
 			a.gitCache = make(map[string]gitCacheEntry)
 		}
 		entry := a.gitCache[paneID]
+		entry.gen++
 		entry.dir = p.Dir
 		entry.mode = "auto"
 		entry.pinnedGitDir = ""
@@ -679,6 +689,7 @@ func (a *App) SelectGitWorktree(paneID string, gitDir string) error {
 		a.gitCache = make(map[string]gitCacheEntry)
 	}
 	entry := a.gitCache[paneID]
+	entry.gen++
 	entry.dir = p.Dir
 	entry.mode = "manual"
 	entry.pinnedGitDir = matched
@@ -752,6 +763,7 @@ func (a *App) refreshPaneGit(p pane.Info, explicit bool) {
 
 	a.gitMu.Lock()
 	cached := a.gitCache[id]
+	startGen := cached.gen
 	cachedGitDir := ""
 	if cached.dir == dir {
 		cachedGitDir = cached.gitDir
@@ -829,7 +841,7 @@ func (a *App) refreshPaneGit(p pane.Info, explicit bool) {
 		hasLinked := hasLinkedWorktrees(items)
 		if mode == "auto" && hasLinked && p.Mode == string(pane.ModeAgy) && strings.TrimSpace(p.ConvID) != "" {
 			mainRoot := mainWorktreePath(items)
-			_, _ = gitinfo.UpdateTranscriptWorktree(&tracker, p.ConvID, a.transcriptPath(p.ConvID), mainRoot, items)
+			_, _ = a.updateTranscript(&tracker, p.ConvID, a.transcriptPath(p.ConvID), mainRoot, items)
 		}
 
 		activeGitDir, effectiveMode, effectivePinned := resolveActiveWorktree(startupGitDir, items, mode, pinnedGitDir, tracker.DetectedGitDir)
@@ -898,6 +910,10 @@ func (a *App) refreshPaneGit(p pane.Info, explicit bool) {
 		a.gitCache = make(map[string]gitCacheEntry)
 	}
 	prev := a.gitCache[id]
+	if prev.gen != startGen {
+		a.gitMu.Unlock()
+		return
+	}
 	changed := prev.branch != res.branch ||
 		prev.worktree != res.worktree ||
 		prev.isWorktree != res.isWorktree ||
@@ -905,6 +921,7 @@ func (a *App) refreshPaneGit(p pane.Info, explicit bool) {
 		prev.hasWorktrees != res.hasWorktrees
 	shouldEmit := changed || (explicit && !prev.refreshed && res.branch != "")
 	a.gitCache[id] = gitCacheEntry{
+		gen:          prev.gen + 1,
 		dir:          dir,
 		gitDir:       res.startupGitDir,
 		mode:         res.mode,
@@ -943,6 +960,13 @@ func (a *App) listWorktrees(dir string) (string, []gitinfo.Worktree, error) {
 		return a.listWorktreesFn(dir)
 	}
 	return gitinfo.ListWorktrees(dir)
+}
+
+func (a *App) updateTranscript(st *gitinfo.TranscriptState, convID, transcriptPath, mainRoot string, worktrees []gitinfo.Worktree) (string, error) {
+	if a.updateTranscriptFn != nil {
+		return a.updateTranscriptFn(st, convID, transcriptPath, mainRoot, worktrees)
+	}
+	return gitinfo.UpdateTranscriptWorktree(st, convID, transcriptPath, mainRoot, worktrees)
 }
 
 func (a *App) transcriptPath(convID string) string {

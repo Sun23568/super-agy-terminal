@@ -94,3 +94,26 @@ export function worktreeLabel(item: GitWorktreeItem): string {
 export function shouldRefreshGitOnStatusTransition(prev: PaneStatus, next: PaneStatus): boolean {
   return prev === 'running' && (next === 'done' || next === 'waiting')
 }
+
+/** Handles keydown while the worktree menu is open, blocking terminal leakage. */
+export function handleWorktreeMenuKey(key: string): { block: boolean; close: boolean } {
+  return { block: true, close: key === 'Escape' }
+}
+
+type DraggableTarget = { draggable: boolean }
+type ListenerHost = {
+  addEventListener: (type: 'mouseup' | 'blur', listener: () => void) => void
+  removeEventListener: (type: 'mouseup' | 'blur', listener: () => void) => void
+}
+
+/** Temporarily disables titlebar drag on mousedown so clicking the branch badge never starts a pane drag. */
+export function suppressTitlebarDrag(bar: DraggableTarget, win: ListenerHost): void {
+  bar.draggable = false
+  const restore = () => {
+    bar.draggable = true
+    win.removeEventListener('mouseup', restore)
+    win.removeEventListener('blur', restore)
+  }
+  win.addEventListener('mouseup', restore)
+  win.addEventListener('blur', restore)
+}

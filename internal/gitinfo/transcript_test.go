@@ -225,3 +225,37 @@ func TestUpdateTranscriptWorktree_IncrementalTruncateConvSwitchAndTailCap(t *tes
 		t.Fatalf("large tail scan offset = %d, want %d", bigState.Offset, sb.Len())
 	}
 }
+
+func TestAnalyzeTranscriptLine_RemoveUnrelatedWorktreeKeepsActive(t *testing.T) {
+	mainRoot := `D:\project\superTer`
+	wtFeat2GD := `D:\project\superTer\.git\worktrees\feat-2`
+	// feat was already removed from disk before transcript scanning, so only main and feat-2 remain.
+	wts := []Worktree{
+		{Path: mainRoot, GitDir: `D:\project\superTer\.git`, Branch: "main", IsMain: true},
+		{Path: `D:\project\superTer\.worktrees\feat-2`, GitDir: wtFeat2GD, Branch: "feat/b", IsMain: false},
+	}
+
+	for _, cmd := range []string{
+		`git worktree remove .worktrees/feat`,
+		`git worktree remove --force /mnt/d/project/superTer/.worktrees/feat`,
+		`git worktree prune`,
+		`rm -rf .worktrees/feat`,
+	} {
+		line := makeTranscriptLine(t, []map[string]any{
+			{"name": "run_command", "args": map[string]string{"CommandLine": quoteArg(cmd)}},
+		})
+		got, changed := AnalyzeTranscriptLine(line, mainRoot, wts, wtFeat2GD)
+		if changed || got != wtFeat2GD {
+			t.Fatalf("unrelated removal %q = (%q, %v), want (%q, false)", cmd, got, changed, wtFeat2GD)
+		}
+	}
+
+	// Removing the actively tracked worktree still clears it.
+	line := makeTranscriptLine(t, []map[string]any{
+		{"name": "run_command", "args": map[string]string{"CommandLine": quoteArg("git worktree remove .worktrees/feat-2")}},
+	})
+	got, changed := AnalyzeTranscriptLine(line, mainRoot, wts, wtFeat2GD)
+	if !changed || got != "" {
+		t.Fatalf("active removal = (%q, %v), want (\"\", true)", got, changed)
+	}
+}

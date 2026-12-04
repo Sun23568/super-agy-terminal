@@ -2,7 +2,7 @@ import { Terminal, type IDisposable } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { api, b64ToBytes, type PaneGitPayload, type PaneInfo } from './api'
-import { formatBranchDisplay } from './git-branch'
+import { formatBranchDisplay, suppressTitlebarDrag } from './git-branch'
 import { actionFor } from './keys'
 import { FONT_DEFAULT, accumulateWheel, clampFont, wheelDeltaPx } from './font'
 import { STATUS_ENABLED, initialStatus, onKey, onOutput, type StatusState } from './status'
@@ -128,6 +128,7 @@ export class PaneView {
     this.branchEl.addEventListener('mousedown', (e) => {
       if (!this.branchEl.classList.contains('clickable')) return
       e.stopPropagation()
+      suppressTitlebarDrag(this.bar, window)
       this.hooks.onFocus(this.id)
     })
     this.branchEl.addEventListener('dragstart', (e) => {

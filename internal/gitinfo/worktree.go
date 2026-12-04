@@ -83,10 +83,7 @@ func ListWorktrees(dir string) (string, []Worktree, error) {
 			if err != nil || !st.IsDir() {
 				continue
 			}
-			branch, err := Branch(wtGitDir)
-			if err != nil {
-				continue
-			}
+			branch, _ := Branch(wtGitDir)
 			linked = append(linked, Worktree{
 				Path:   wtPath,
 				GitDir: wtGitDir,

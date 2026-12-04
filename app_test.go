@@ -1527,3 +1527,167 @@ func TestEmitterConvTriggersAsyncRefreshGit(t *testing.T) {
 		t.Fatal("timed out waiting for async pane:git after pane:conv")
 	}
 }
+
+func TestRefreshGit_LinkedWorktreeTransientHEADPreservesManualPinAndTracking(t *testing.T) {
+	repo, _, _, wtAGitDir, _, _ := setupRepoWithWorktrees(t)
+	mgr := newTestPaneManager(t)
+	p, err := mgr.Create(repo, pane.ModePlain, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := newReadyApp(t, state.State{}, nil)
+	app.mgr = mgr
+	app.headRetryDelay = time.Millisecond
+
+	var mu sync.Mutex
+	var events []map[string]any
+	app.emitFn = func(name string, payload any) {
+		if name != "pane:git" {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if m, ok := payload.(map[string]any); ok {
+			events = append(events, m)
+		}
+	}
+
+	if err := app.SelectGitWorktree(p.ID, wtAGitDir); err != nil {
+		t.Fatalf("SelectGitWorktree(wt-a) error: %v", err)
+	}
+	if len(events) != 1 || events[0]["branch"] != "feat/a" || events[0]["manual"] != true {
+		t.Fatalf("initial manual events = %#v", events)
+	}
+
+	// Simulate transient unreadable HEAD during atomic replace inside wt-a (wtAGitDir and wtADir remain).
+	headPath := filepath.Join(wtAGitDir, "HEAD")
+	if err := os.Remove(headPath); err != nil {
+		t.Fatal(err)
+	}
+	app.RefreshGit(p.ID)
+
+	if len(events) != 1 {
+		t.Fatalf("transient HEAD gap emitted unexpected event: %#v", events)
+	}
+	app.gitMu.Lock()
+	entry := app.gitCache[p.ID]
+	app.gitMu.Unlock()
+	if entry.mode != "manual" || !gitinfo.SameGitDir(entry.pinnedGitDir, wtAGitDir) || entry.branch != "feat/a" {
+		t.Fatalf("manual pin lost across transient HEAD gap: %+v", entry)
+	}
+}
+
+func TestSelectGitWorktree_NotOverwrittenByInFlightRefresh(t *testing.T) {
+	repo, mainGitDir, wtADir, wtAGitDir, wtBDir, wtBGitDir := setupRepoWithWorktrees(t)
+	mgr := newTestPaneManager(t)
+	p, err := mgr.Create(repo, pane.ModePlain, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := newReadyApp(t, state.State{}, nil)
+	app.mgr = mgr
+
+	var mu sync.Mutex
+	var events []map[string]any
+	app.emitFn = func(name string, payload any) {
+		if name != "pane:git" {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if m, ok := payload.(map[string]any); ok {
+			events = append(events, m)
+		}
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var blockMu sync.Mutex
+	blocked := false
+	app.listWorktreesFn = func(dir string) (string, []gitinfo.Worktree, error) {
+		blockMu.Lock()
+		first := !blocked
+		blocked = true
+		blockMu.Unlock()
+		if first {
+			close(entered)
+			<-release
+		}
+		return gitinfo.ListWorktrees(dir)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		app.RefreshGit(p.ID)
+	}()
+
+	<-entered
+	if err := app.SelectGitWorktree(p.ID, wtBGitDir); err != nil {
+		t.Fatalf("SelectGitWorktree(wt-b) error: %v", err)
+	}
+	close(release)
+	<-done
+
+	app.gitMu.Lock()
+	entry := app.gitCache[p.ID]
+	app.gitMu.Unlock()
+	if entry.mode != "manual" || !gitinfo.SameGitDir(entry.pinnedGitDir, wtBGitDir) || entry.branch != "feat/b" {
+		t.Fatalf("stale in-flight refresh overwrote manual pin: %+v", entry)
+	}
+	mu.Lock()
+	last := events[len(events)-1]
+	mu.Unlock()
+	if last["branch"] != "feat/b" || last["manual"] != true {
+		t.Fatalf("stale in-flight refresh emitted outdated event: %#v", events)
+	}
+	_, _, _, _ = mainGitDir, wtADir, wtAGitDir, wtBDir
+}
+
+func TestListGitWorktrees_HonorsTimeoutDuringTranscriptScan(t *testing.T) {
+	repo, _, _, _, _, _ := setupRepoWithWorktrees(t)
+	tmp := t.TempDir()
+	hist, err := history.Open(filepath.Join(tmp, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hist.Upsert(history.Record{Key: "conv-slow", ConvID: "conv-slow", Name: "repo", Dir: repo}); err != nil {
+		t.Fatal(err)
+	}
+	mgr := pane.New(pane.Deps{
+		Start:     func(pty.Options) (pty.Session, error) { return newFakeAppSession(), nil },
+		History:   hist,
+		Follow:    func(ctx context.Context, _ string, _ func(string)) { <-ctx.Done() },
+		CmdExe:    "cmd.exe",
+		DataDir:   tmp,
+		CtrlCWait: time.Millisecond,
+	})
+	t.Cleanup(func() { mgr.CloseAll() })
+	p, _, err := mgr.Restore("conv-slow", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := newReadyApp(t, state.State{}, hist)
+	app.mgr = mgr
+	app.gitTimeout = 25 * time.Millisecond
+
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	app.updateTranscriptFn = func(*gitinfo.TranscriptState, string, string, string, []gitinfo.Worktree) (string, error) {
+		<-block
+		return "", nil
+	}
+
+	start := time.Now()
+	_, err = app.ListGitWorktrees(p.ID)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("ListGitWorktrees on blocked transcript scan = nil error, want timeout error")
+	}
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("ListGitWorktrees blocked %v on transcript scan, want timeout near 25ms", elapsed)
+	}
+}

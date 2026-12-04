@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'vitest'
 import {
   formatBranchDisplay,
+  handleWorktreeMenuKey,
   shouldRefreshGitOnStatusTransition,
+  suppressTitlebarDrag,
   worktreeLabel,
   type GitWorktreeItem,
 } from './git-branch'
@@ -107,5 +109,35 @@ describe('shouldRefreshGitOnStatusTransition', () => {
     expect(shouldRefreshGitOnStatusTransition('waiting', 'running')).toBe(false)
     expect(shouldRefreshGitOnStatusTransition('running', 'running')).toBe(false)
     expect(shouldRefreshGitOnStatusTransition('done', 'done')).toBe(false)
+  })
+})
+
+describe('handleWorktreeMenuKey', () => {
+  test('closes menu on Escape and blocks all other keys from leaking to terminal while open', () => {
+    expect(handleWorktreeMenuKey('Escape')).toEqual({ block: true, close: true })
+    expect(handleWorktreeMenuKey('Enter')).toEqual({ block: true, close: false })
+    expect(handleWorktreeMenuKey('ArrowDown')).toEqual({ block: true, close: false })
+    expect(handleWorktreeMenuKey('a')).toEqual({ block: true, close: false })
+  })
+})
+
+describe('suppressTitlebarDrag', () => {
+  test('disables titlebar draggable on mousedown and restores it once mouseup/blur fires', () => {
+    const bar = { draggable: true }
+    const listeners = new Map<string, () => void>()
+    const win = {
+      addEventListener: (type: string, fn: () => void) => listeners.set(type, fn),
+      removeEventListener: (type: string, fn: () => void) => {
+        if (listeners.get(type) === fn) listeners.delete(type)
+      },
+    }
+    suppressTitlebarDrag(bar, win)
+    expect(bar.draggable).toBe(false)
+    expect(listeners.has('mouseup')).toBe(true)
+    expect(listeners.has('blur')).toBe(true)
+
+    listeners.get('mouseup')!()
+    expect(bar.draggable).toBe(true)
+    expect(listeners.size).toBe(0)
   })
 })

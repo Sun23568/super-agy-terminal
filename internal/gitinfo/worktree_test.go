@@ -158,3 +158,40 @@ func TestNormalizeMatchKeyAndMatchWorktreePath(t *testing.T) {
 		}
 	}
 }
+
+func TestListWorktrees_KeepsLinkedWorktreeWithUnreadableHEAD(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	mainGitDir := filepath.Join(repo, ".git")
+	wtDir := filepath.Join(repo, ".worktrees", "feat-transient")
+	wtGitDir := filepath.Join(mainGitDir, "worktrees", "feat-transient")
+	for _, d := range []string{mainGitDir, wtDir, wtGitDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(mainGitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".git"), []byte("gitdir: "+wtGitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "commondir"), []byte("../..\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtGitDir, "gitdir"), []byte(filepath.Join(wtDir, ".git")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// HEAD is intentionally absent/unreadable right now (atomic replace window).
+
+	_, items, err := ListWorktrees(repo)
+	if err != nil {
+		t.Fatalf("ListWorktrees error: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("len(items) = %d (%+v), want 2 (transient unreadable HEAD must not drop valid worktree)", len(items), items)
+	}
+	if items[1].GitDir != wtGitDir || items[1].Path != wtDir || items[1].Branch != "" {
+		t.Fatalf("items[1] = %+v, want gitDir=%q path=%q branch=\"\"", items[1], wtGitDir, wtDir)
+	}
+}

@@ -1,6 +1,6 @@
 import './style.css'
 import { api, onEvent, type HistoryRecord, type Mode, type PaneGitPayload, type PaneInfo } from './api'
-import { shouldRefreshGitOnStatusTransition, worktreeLabel } from './git-branch'
+import { handleWorktreeMenuKey, shouldRefreshGitOnStatusTransition, worktreeLabel } from './git-branch'
 import { bindKeys, isModalAllowedAction, type Action } from './keys'
 import { leaves, movePane, neighbor, removePane, setRatio, splitPane, type Node, type Path, type Side } from './layout'
 import { PaneView } from './pane-view'
@@ -464,7 +464,7 @@ async function showWorktreeMenu(id: string, anchor: HTMLElement) {
   if (list.canAuto) {
     addRow(list.mode === 'auto', '自动跟踪', '对话联动', '自动跟踪该格子对话当前操作的 worktree', () => {
       api.selectGitWorktree(id, '').catch((err) => toast(`恢复自动跟踪失败：${errorText(err)}`))
-      focusPane(focused)
+      if (focused) views.get(focused)?.focus()
     })
     const sep = document.createElement('div')
     sep.className = 'menu-sep'
@@ -475,7 +475,7 @@ async function showWorktreeMenu(id: string, anchor: HTMLElement) {
     const checked = list.mode === 'manual' ? item.active : !list.canAuto && item.active
     addRow(checked, worktreeLabel(item), item.branch || 'detached', item.path, () => {
       api.selectGitWorktree(id, item.gitDir).catch((err) => toast(`切换 worktree 失败：${errorText(err)}`))
-      focusPane(focused)
+      if (focused) views.get(focused)?.focus()
     })
   }
 
@@ -611,6 +611,7 @@ function openFileOpenSettings() {
 }
 
 function onAction(a: Action) {
+  hideWtMenu()
   if (dirPicker.open && !isModalAllowedAction(a)) return
   // Palette, composer, and settings only react to their own toggle key.
   if (snippetPalette.open) {
@@ -696,11 +697,16 @@ window.addEventListener(
       }
       return
     }
-    if (e.key === 'Escape' && !wtMenu.classList.contains('hidden')) {
-      e.preventDefault()
-      e.stopPropagation()
-      hideWtMenu()
-      focusPane(focused)
+    if (!wtMenu.classList.contains('hidden')) {
+      const r = handleWorktreeMenuKey(e.key)
+      if (r.block) {
+        e.preventDefault()
+        e.stopPropagation()
+      }
+      if (r.close) {
+        hideWtMenu()
+        if (focused) views.get(focused)?.focus()
+      }
       return
     }
     if (e.key === 'Escape' && history.open) history.hide()

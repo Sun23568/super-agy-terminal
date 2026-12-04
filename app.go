@@ -26,19 +26,47 @@ import (
 
 const wslDistro = "AgentDeck"
 const historyJSONL = `\\wsl.localhost\AgentDeck\home\agentdeck\.gemini\antigravity-cli\history.jsonl`
+const defaultBrainRoot = `\\wsl.localhost\AgentDeck\home\agentdeck\.gemini\antigravity-cli\brain`
 
 const (
-	gitPollInterval = 5 * time.Second
-	gitReadTimeout  = 500 * time.Millisecond
-	pathCacheTTL    = 30 * time.Second
-	pathStatTimeout = 300 * time.Millisecond
+	gitPollInterval       = 5 * time.Second
+	gitReadTimeout        = 500 * time.Millisecond
+	defaultHeadRetryDelay = 30 * time.Millisecond
+	pathCacheTTL          = 30 * time.Second
+	pathStatTimeout       = 300 * time.Millisecond
 )
 
 type gitCacheEntry struct {
-	dir       string
-	gitDir    string
-	branch    string
-	refreshed bool // true once an explicit RefreshGit has completed for this pane
+	dir          string
+	gitDir       string
+	mode         string // "auto" (default) or "manual"
+	pinnedGitDir string
+	tracker      gitinfo.TranscriptState
+	branch       string
+	worktree     string
+	isWorktree   bool
+	manual       bool
+	hasWorktrees bool
+	refreshed    bool // true once an explicit RefreshGit has completed for this pane
+}
+
+// GitWorktreeItem represents one selectable working tree in a pane's repository.
+type GitWorktreeItem struct {
+	Path      string `json:"path"`
+	GitDir    string `json:"gitDir"`
+	Branch    string `json:"branch"`
+	IsMain    bool   `json:"isMain"`
+	IsStartup bool   `json:"isStartup"`
+	Active    bool   `json:"active"`
+}
+
+// GitWorktreeList describes the worktree tracking mode and available targets for a pane.
+type GitWorktreeList struct {
+	Mode          string            `json:"mode"`
+	ActiveGitDir  string            `json:"activeGitDir"`
+	StartupGitDir string            `json:"startupGitDir"`
+	CanAuto       bool              `json:"canAuto"`
+	Items         []GitWorktreeItem `json:"items"`
 }
 
 type pathCacheKey struct {
@@ -61,12 +89,15 @@ type App struct {
 	startErr  error
 	ready     chan struct{} // closed when startup finished; bindings wait on it
 
-	emitFn       func(event string, payload any)
-	findGitDirFn func(dir string) (string, error)
-	readBranchFn func(gitDir string) (string, error)
-	gitTimeout   time.Duration
-	gitMu        sync.Mutex
-	gitCache     map[string]gitCacheEntry
+	emitFn          func(event string, payload any)
+	findGitDirFn    func(dir string) (string, error)
+	readBranchFn    func(gitDir string) (string, error)
+	listWorktreesFn func(dir string) (string, []gitinfo.Worktree, error)
+	brainRoot       string
+	headRetryDelay  time.Duration
+	gitTimeout      time.Duration
+	gitMu           sync.Mutex
+	gitCache        map[string]gitCacheEntry
 
 	paneDirFn   func(paneID string) (string, bool)
 	statFn      func(winPath string) (os.FileInfo, error)
@@ -102,6 +133,9 @@ func (e emitter) Exit(id string) {
 }
 func (e emitter) Conv(id, convID string) {
 	e.a.emit("pane:conv", map[string]string{"id": id, "convId": convID})
+	if e.a.mgr != nil {
+		go e.a.RefreshGit(id)
+	}
 }
 
 func (a *App) alert(id, msg string) {
@@ -511,11 +545,148 @@ func (a *App) RefreshGit(id string) {
 	}
 	for _, p := range a.mgr.List() {
 		if p.ID == id {
-			a.refreshPaneGit(p.ID, p.Dir, true)
+			a.refreshPaneGit(p, true)
 			return
 		}
 	}
 	a.forgetGit(id)
+}
+
+// ListGitWorktrees returns the repository's main working tree and linked worktrees for paneID.
+func (a *App) ListGitWorktrees(paneID string) (GitWorktreeList, error) {
+	a.wait()
+	p, ok := a.lookupPane(paneID)
+	if !ok {
+		return GitWorktreeList{}, pane.ErrNoSuchPane
+	}
+	timeout := a.effectiveGitTimeout()
+	type listRes struct {
+		startup string
+		items   []gitinfo.Worktree
+		err     error
+	}
+	ch := make(chan listRes, 1)
+	go func() {
+		st, items, err := a.listWorktrees(p.Dir)
+		ch <- listRes{startup: st, items: items, err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var res listRes
+	select {
+	case res = <-ch:
+	case <-timer.C:
+		return GitWorktreeList{}, errors.New("读取 worktree 列表超时")
+	}
+	if res.err != nil {
+		return GitWorktreeList{}, res.err
+	}
+
+	a.gitMu.Lock()
+	cached := a.gitCache[paneID]
+	a.gitMu.Unlock()
+
+	mode := normalizeGitMode(cached.mode)
+	pinned := cached.pinnedGitDir
+	tracker := cached.tracker
+
+	hasLinked := hasLinkedWorktrees(res.items)
+	if mode == "auto" && hasLinked && p.Mode == string(pane.ModeAgy) && strings.TrimSpace(p.ConvID) != "" {
+		mainRoot := mainWorktreePath(res.items)
+		_, _ = gitinfo.UpdateTranscriptWorktree(&tracker, p.ConvID, a.transcriptPath(p.ConvID), mainRoot, res.items)
+	}
+
+	activeGitDir, effectiveMode, _ := resolveActiveWorktree(res.startup, res.items, mode, pinned, tracker.DetectedGitDir)
+
+	outItems := make([]GitWorktreeItem, 0, len(res.items))
+	for _, wt := range res.items {
+		outItems = append(outItems, GitWorktreeItem{
+			Path:      wt.Path,
+			GitDir:    wt.GitDir,
+			Branch:    wt.Branch,
+			IsMain:    wt.IsMain,
+			IsStartup: gitinfo.SameGitDir(wt.GitDir, res.startup),
+			Active:    gitinfo.SameGitDir(wt.GitDir, activeGitDir),
+		})
+	}
+	return GitWorktreeList{
+		Mode:          effectiveMode,
+		ActiveGitDir:  activeGitDir,
+		StartupGitDir: res.startup,
+		CanAuto:       p.Mode == string(pane.ModeAgy),
+		Items:         outItems,
+	}, nil
+}
+
+// SelectGitWorktree pins paneID to gitDir (manual mode) or restores auto tracking when gitDir is empty.
+func (a *App) SelectGitWorktree(paneID string, gitDir string) error {
+	a.wait()
+	p, ok := a.lookupPane(paneID)
+	if !ok {
+		return pane.ErrNoSuchPane
+	}
+	target := strings.TrimSpace(gitDir)
+	if target == "" {
+		a.gitMu.Lock()
+		if a.gitCache == nil {
+			a.gitCache = make(map[string]gitCacheEntry)
+		}
+		entry := a.gitCache[paneID]
+		entry.dir = p.Dir
+		entry.mode = "auto"
+		entry.pinnedGitDir = ""
+		a.gitCache[paneID] = entry
+		a.gitMu.Unlock()
+		a.refreshPaneGit(p, true)
+		return nil
+	}
+
+	timeout := a.effectiveGitTimeout()
+	type listRes struct {
+		items []gitinfo.Worktree
+		err   error
+	}
+	ch := make(chan listRes, 1)
+	go func() {
+		_, items, err := a.listWorktrees(p.Dir)
+		ch <- listRes{items: items, err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var res listRes
+	select {
+	case res = <-ch:
+	case <-timer.C:
+		return errors.New("校验 worktree 超时")
+	}
+	if res.err != nil {
+		return res.err
+	}
+
+	var matched string
+	for _, wt := range res.items {
+		if gitinfo.SameGitDir(wt.GitDir, target) {
+			matched = wt.GitDir
+			break
+		}
+	}
+	if matched == "" {
+		return fmt.Errorf("无效的 worktree：%s", target)
+	}
+
+	a.gitMu.Lock()
+	if a.gitCache == nil {
+		a.gitCache = make(map[string]gitCacheEntry)
+	}
+	entry := a.gitCache[paneID]
+	entry.dir = p.Dir
+	entry.mode = "manual"
+	entry.pinnedGitDir = matched
+	a.gitCache[paneID] = entry
+	a.gitMu.Unlock()
+
+	a.refreshPaneGit(p, true)
+	return nil
 }
 
 func (a *App) pollGit() {
@@ -552,7 +723,7 @@ func (a *App) pollGitOnce() {
 		if strings.HasPrefix(p.Dir, `\\`) {
 			continue
 		}
-		a.refreshPaneGit(p.ID, p.Dir, false)
+		a.refreshPaneGit(p, false)
 	}
 }
 
@@ -563,52 +734,145 @@ func (a *App) forgetGit(id string) {
 }
 
 type gitReadResult struct {
-	gitDir string
-	branch string
+	startupGitDir  string
+	activeGitDir   string
+	mode           string
+	pinnedGitDir   string
+	tracker        gitinfo.TranscriptState
+	branch         string
+	worktree       string
+	isWorktree     bool
+	manual         bool
+	hasWorktrees   bool
+	transientError bool
 }
 
-func (a *App) refreshPaneGit(id, dir string, explicit bool) {
+func (a *App) refreshPaneGit(p pane.Info, explicit bool) {
+	id, dir := p.ID, p.Dir
+
 	a.gitMu.Lock()
 	cached := a.gitCache[id]
 	cachedGitDir := ""
 	if cached.dir == dir {
 		cachedGitDir = cached.gitDir
 	}
+	mode := normalizeGitMode(cached.mode)
+	pinnedGitDir := cached.pinnedGitDir
+	tracker := cached.tracker
 	a.gitMu.Unlock()
 
-	findGitDir := a.findGitDirFn
-	if findGitDir == nil {
-		findGitDir = gitinfo.FindGitDir
-	}
 	readBranch := a.readBranchFn
 	if readBranch == nil {
 		readBranch = gitinfo.Branch
 	}
-	timeout := a.gitTimeout
-	if timeout <= 0 {
-		timeout = gitReadTimeout
+	retryDelay := a.headRetryDelay
+	if retryDelay <= 0 {
+		retryDelay = defaultHeadRetryDelay
 	}
+	timeout := a.effectiveGitTimeout()
 
 	ch := make(chan gitReadResult, 1)
 	go func() {
-		gd := cachedGitDir
-		var branch string
-		if gd != "" {
-			if b, err := readBranch(gd); err == nil {
-				branch = b
-			} else {
-				gd = ""
-			}
-		}
-		if gd == "" && dir != "" {
-			if found, err := findGitDir(dir); err == nil {
-				if b, err := readBranch(found); err == nil {
-					gd = found
+		// Legacy / test-hook single-repo path when findGitDirFn is explicitly injected without listWorktreesFn.
+		if a.findGitDirFn != nil && a.listWorktreesFn == nil {
+			gd := cachedGitDir
+			var branch string
+			if gd != "" {
+				b, transient, err := readBranchWithRetry(readBranch, gd, retryDelay)
+				if err == nil {
 					branch = b
+				} else if transient {
+					ch <- gitReadResult{transientError: true}
+					return
+				} else {
+					gd = ""
+				}
+			}
+			if gd == "" && dir != "" {
+				if found, err := a.findGitDirFn(dir); err == nil {
+					b, transient, err := readBranchWithRetry(readBranch, found, retryDelay)
+					if err == nil {
+						gd = found
+						branch = b
+					} else if transient {
+						ch <- gitReadResult{transientError: true}
+						return
+					}
+				}
+			}
+			ch <- gitReadResult{
+				startupGitDir: gd,
+				activeGitDir:  gd,
+				mode:          "auto",
+				tracker:       tracker,
+				branch:        branch,
+			}
+			return
+		}
+
+		startupGitDir, items, err := a.listWorktrees(dir)
+		if err != nil {
+			// If startup gitDir vanished, clear branch; if directory still exists, check transient read.
+			if cachedGitDir != "" {
+				if st, stErr := os.Stat(cachedGitDir); stErr == nil && st.IsDir() {
+					ch <- gitReadResult{transientError: true}
+					return
+				}
+			}
+			ch <- gitReadResult{
+				mode:    "auto",
+				tracker: tracker,
+			}
+			return
+		}
+
+		hasLinked := hasLinkedWorktrees(items)
+		if mode == "auto" && hasLinked && p.Mode == string(pane.ModeAgy) && strings.TrimSpace(p.ConvID) != "" {
+			mainRoot := mainWorktreePath(items)
+			_, _ = gitinfo.UpdateTranscriptWorktree(&tracker, p.ConvID, a.transcriptPath(p.ConvID), mainRoot, items)
+		}
+
+		activeGitDir, effectiveMode, effectivePinned := resolveActiveWorktree(startupGitDir, items, mode, pinnedGitDir, tracker.DetectedGitDir)
+		if effectiveMode == "auto" && tracker.DetectedGitDir != "" && !hasWorktreeGitDir(items, tracker.DetectedGitDir) {
+			tracker.DetectedGitDir = ""
+		}
+
+		branch, transient, err := readBranchWithRetry(readBranch, activeGitDir, retryDelay)
+		if err != nil {
+			if transient {
+				ch <- gitReadResult{transientError: true}
+				return
+			}
+			// If active worktree disappeared between list and read, fall back to startup gitDir.
+			if !gitinfo.SameGitDir(activeGitDir, startupGitDir) {
+				activeGitDir = startupGitDir
+				effectiveMode = "auto"
+				effectivePinned = ""
+				tracker.DetectedGitDir = ""
+				b2, tr2, err2 := readBranchWithRetry(readBranch, startupGitDir, retryDelay)
+				if err2 == nil {
+					branch = b2
+				} else if tr2 {
+					ch <- gitReadResult{transientError: true}
+					return
 				}
 			}
 		}
-		ch <- gitReadResult{gitDir: gd, branch: branch}
+
+		wtPath := worktreePathFor(items, activeGitDir)
+		isWt := activeGitDir != "" && startupGitDir != "" && !gitinfo.SameGitDir(activeGitDir, startupGitDir)
+		ch <- gitReadResult{
+			startupGitDir: startupGitDir,
+			activeGitDir:  activeGitDir,
+			mode:          effectiveMode,
+			pinnedGitDir:  effectivePinned,
+			tracker:       tracker,
+			branch:        branch,
+			worktree:      wtPath,
+			isWorktree:    isWt,
+			manual:        effectiveMode == "manual",
+			hasWorktrees:  hasLinked,
+		}
 	}()
 
 	var res gitReadResult
@@ -617,6 +881,10 @@ func (a *App) refreshPaneGit(id, dir string, explicit bool) {
 	select {
 	case res = <-ch:
 	case <-timer.C:
+		return
+	}
+
+	if res.transientError {
 		return
 	}
 
@@ -630,18 +898,161 @@ func (a *App) refreshPaneGit(id, dir string, explicit bool) {
 		a.gitCache = make(map[string]gitCacheEntry)
 	}
 	prev := a.gitCache[id]
-	shouldEmit := prev.branch != res.branch || (explicit && !prev.refreshed && res.branch != "")
+	changed := prev.branch != res.branch ||
+		prev.worktree != res.worktree ||
+		prev.isWorktree != res.isWorktree ||
+		prev.manual != res.manual ||
+		prev.hasWorktrees != res.hasWorktrees
+	shouldEmit := changed || (explicit && !prev.refreshed && res.branch != "")
 	a.gitCache[id] = gitCacheEntry{
-		dir:       dir,
-		gitDir:    res.gitDir,
-		branch:    res.branch,
-		refreshed: prev.refreshed || explicit,
+		dir:          dir,
+		gitDir:       res.startupGitDir,
+		mode:         res.mode,
+		pinnedGitDir: res.pinnedGitDir,
+		tracker:      res.tracker,
+		branch:       res.branch,
+		worktree:     res.worktree,
+		isWorktree:   res.isWorktree,
+		manual:       res.manual,
+		hasWorktrees: res.hasWorktrees,
+		refreshed:    prev.refreshed || explicit,
 	}
 	a.gitMu.Unlock()
 
 	if shouldEmit {
-		a.emit("pane:git", map[string]string{"id": id, "branch": res.branch})
+		a.emit("pane:git", map[string]any{
+			"id":           id,
+			"branch":       res.branch,
+			"worktree":     res.worktree,
+			"isWorktree":   res.isWorktree,
+			"manual":       res.manual,
+			"hasWorktrees": res.hasWorktrees,
+		})
 	}
+}
+
+func (a *App) effectiveGitTimeout() time.Duration {
+	if a.gitTimeout > 0 {
+		return a.gitTimeout
+	}
+	return gitReadTimeout
+}
+
+func (a *App) listWorktrees(dir string) (string, []gitinfo.Worktree, error) {
+	if a.listWorktreesFn != nil {
+		return a.listWorktreesFn(dir)
+	}
+	return gitinfo.ListWorktrees(dir)
+}
+
+func (a *App) transcriptPath(convID string) string {
+	root := a.brainRoot
+	if root == "" {
+		root = defaultBrainRoot
+	}
+	if strings.HasPrefix(root, `\\`) {
+		return paths.JoinWin(root, convID, ".system_generated", "logs", "transcript.jsonl")
+	}
+	return filepath.Join(root, convID, ".system_generated", "logs", "transcript.jsonl")
+}
+
+func (a *App) lookupPane(paneID string) (pane.Info, bool) {
+	if a.mgr == nil || paneID == "" {
+		return pane.Info{}, false
+	}
+	for _, p := range a.mgr.List() {
+		if p.ID == paneID {
+			return p, true
+		}
+	}
+	return pane.Info{}, false
+}
+
+func normalizeGitMode(mode string) string {
+	if mode == "manual" {
+		return "manual"
+	}
+	return "auto"
+}
+
+func hasLinkedWorktrees(items []gitinfo.Worktree) bool {
+	for _, wt := range items {
+		if !wt.IsMain {
+			return true
+		}
+	}
+	return false
+}
+
+func hasWorktreeGitDir(items []gitinfo.Worktree, gitDir string) bool {
+	if strings.TrimSpace(gitDir) == "" {
+		return false
+	}
+	for _, wt := range items {
+		if gitinfo.SameGitDir(wt.GitDir, gitDir) {
+			return true
+		}
+	}
+	return false
+}
+
+func mainWorktreePath(items []gitinfo.Worktree) string {
+	for _, wt := range items {
+		if wt.IsMain {
+			return wt.Path
+		}
+	}
+	return ""
+}
+
+func worktreePathFor(items []gitinfo.Worktree, gitDir string) string {
+	for _, wt := range items {
+		if gitinfo.SameGitDir(wt.GitDir, gitDir) {
+			return wt.Path
+		}
+	}
+	return ""
+}
+
+func resolveActiveWorktree(startupGitDir string, items []gitinfo.Worktree, mode, pinnedGitDir, detectedGitDir string) (activeGitDir, effectiveMode, effectivePinned string) {
+	if mode == "manual" {
+		if hasWorktreeGitDir(items, pinnedGitDir) {
+			return pinnedGitDir, "manual", pinnedGitDir
+		}
+		// Pinned worktree disappeared: drop manual lock and fall back.
+		mode = "auto"
+		pinnedGitDir = ""
+	}
+	if detectedGitDir != "" && hasWorktreeGitDir(items, detectedGitDir) {
+		return detectedGitDir, "auto", ""
+	}
+	return startupGitDir, "auto", ""
+}
+
+func readBranchWithRetry(readBranch func(string) (string, error), gitDir string, retryDelay time.Duration) (branch string, transient bool, err error) {
+	if strings.TrimSpace(gitDir) == "" {
+		return "", false, gitinfo.ErrNotRepo
+	}
+	b, err := readBranch(gitDir)
+	if err == nil {
+		return b, false, nil
+	}
+	st, statErr := os.Stat(gitDir)
+	if statErr != nil || !st.IsDir() {
+		return "", false, err
+	}
+	if retryDelay > 0 {
+		time.Sleep(retryDelay)
+	}
+	b, err = readBranch(gitDir)
+	if err == nil {
+		return b, false, nil
+	}
+	st, statErr = os.Stat(gitDir)
+	if statErr == nil && st.IsDir() {
+		return "", true, err
+	}
+	return "", false, err
 }
 
 // ResolvePaths checks whether each candidate path exists for paneID, returning

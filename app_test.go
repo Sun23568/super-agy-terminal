@@ -358,6 +358,23 @@ type emittedEvent struct {
 	payload map[string]string
 }
 
+func toStringPayload(payload any) map[string]string {
+	if m, ok := payload.(map[string]string); ok {
+		return m
+	}
+	if m, ok := payload.(map[string]any); ok {
+		out := make(map[string]string, 2)
+		if id, ok := m["id"].(string); ok {
+			out["id"] = id
+		}
+		if branch, ok := m["branch"].(string); ok {
+			out["branch"] = branch
+		}
+		return out
+	}
+	return nil
+}
+
 func newTestPaneManager(t *testing.T) *pane.Manager {
 	t.Helper()
 	tmp := t.TempDir()
@@ -422,8 +439,7 @@ func TestRefreshGitCachesGitDirAndEmitsOnlyOnChange(t *testing.T) {
 	app.emitFn = func(name string, payload any) {
 		mu.Lock()
 		defer mu.Unlock()
-		m, _ := payload.(map[string]string)
-		events = append(events, emittedEvent{name: name, payload: m})
+		events = append(events, emittedEvent{name: name, payload: toStringPayload(payload)})
 	}
 	app.findGitDirFn = func(dir string) (string, error) {
 		mu.Lock()
@@ -515,7 +531,7 @@ func TestPollGitSkipsUNCDirsAndEvictsClosedPanes(t *testing.T) {
 	app.emitFn = func(name string, payload any) {
 		mu.Lock()
 		defer mu.Unlock()
-		events = append(events, emittedEvent{name: name, payload: payload.(map[string]string)})
+		events = append(events, emittedEvent{name: name, payload: toStringPayload(payload)})
 	}
 
 	app.pollGitOnce()
@@ -571,7 +587,7 @@ func TestRefreshGitAbandonsSlowReadOverTimeout(t *testing.T) {
 	app.emitFn = func(name string, payload any) {
 		mu.Lock()
 		defer mu.Unlock()
-		events = append(events, emittedEvent{name: name, payload: payload.(map[string]string)})
+		events = append(events, emittedEvent{name: name, payload: toStringPayload(payload)})
 	}
 	app.findGitDirFn = func(d string) (string, error) { return d + "/.git", nil }
 	app.readBranchFn = func(string) (string, error) { return "main", nil }
@@ -630,7 +646,7 @@ func TestRefreshGitDeliversBranchAfterEarlyPollBeforeViewMount(t *testing.T) {
 	app.emitFn = func(name string, payload any) {
 		mu.Lock()
 		defer mu.Unlock()
-		events = append(events, emittedEvent{name: name, payload: payload.(map[string]string)})
+		events = append(events, emittedEvent{name: name, payload: toStringPayload(payload)})
 	}
 
 	// Simulate 5s poller running after mgr.Create added the pane, before frontend addView mounted views.get(id).
@@ -1082,5 +1098,432 @@ func TestOpenInEditorRoutingErrorsAndStatTimeout(t *testing.T) {
 	}
 	if lastTarget != `D:\slow\a.xlsx` {
 		t.Fatalf("lastTarget = %q, want raw xlsx path", lastTarget)
+	}
+}
+
+func setupRepoWithWorktrees(t *testing.T) (repo, mainGitDir, wtADir, wtAGitDir, wtBDir, wtBGitDir string) {
+	t.Helper()
+	tmp := t.TempDir()
+	repo = filepath.Join(tmp, "repo")
+	mainGitDir = filepath.Join(repo, ".git")
+	wtADir = filepath.Join(repo, ".worktrees", "wt-a")
+	wtAGitDir = filepath.Join(mainGitDir, "worktrees", "wt-a")
+	wtBDir = filepath.Join(repo, ".worktrees", "wt-b")
+	wtBGitDir = filepath.Join(mainGitDir, "worktrees", "wt-b")
+	for _, d := range []string{mainGitDir, wtADir, wtAGitDir, wtBDir, wtBGitDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(p, content string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(mainGitDir, "HEAD"), "ref: refs/heads/main\n")
+	write(filepath.Join(wtADir, ".git"), "gitdir: "+wtAGitDir+"\n")
+	write(filepath.Join(wtAGitDir, "commondir"), "../..\n")
+	write(filepath.Join(wtAGitDir, "gitdir"), filepath.Join(wtADir, ".git")+"\n")
+	write(filepath.Join(wtAGitDir, "HEAD"), "ref: refs/heads/feat/a\n")
+	write(filepath.Join(wtBDir, ".git"), "gitdir: "+wtBGitDir+"\n")
+	write(filepath.Join(wtBGitDir, "commondir"), "../..\n")
+	write(filepath.Join(wtBGitDir, "gitdir"), filepath.Join(wtBDir, ".git")+"\n")
+	write(filepath.Join(wtBGitDir, "HEAD"), "ref: refs/heads/feat/b\n")
+	return
+}
+
+func writeTranscriptToolCall(t *testing.T, brainRoot, convID, toolName, argKey, argVal string) {
+	t.Helper()
+	logDir := filepath.Join(brainRoot, convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	escapedVal := strings.ReplaceAll(strings.ReplaceAll(argVal, `\`, `\\`), `"`, `\"`)
+	line := fmt.Sprintf(`{"type":"PLANNER_RESPONSE","tool_calls":[{"name":%q,"args":{%q:"\"%s\""}}]}`+"\n", toolName, argKey, escapedVal)
+	f, err := os.OpenFile(filepath.Join(logDir, "transcript.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(line); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRefreshGit_TracksPerPaneWorktreeWithoutCrossTalkAndSkipsTranscriptWithoutWorktrees(t *testing.T) {
+	// Part 1: Repo without linked worktrees must skip reading transcript.jsonl completely.
+	plainTmp := t.TempDir()
+	singleRepo := filepath.Join(plainTmp, "single")
+	if err := os.MkdirAll(filepath.Join(singleRepo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(singleRepo, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	brainRoot := filepath.Join(plainTmp, "brain")
+	writeTranscriptToolCall(t, brainRoot, "conv-single", "edit_file", "Path", filepath.Join(singleRepo, "a.go"))
+
+	hist, err := history.Open(filepath.Join(plainTmp, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hist.Upsert(history.Record{Key: "conv-single", ConvID: "conv-single", Name: "single", Dir: singleRepo}); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := pane.New(pane.Deps{
+		Start:     func(pty.Options) (pty.Session, error) { return newFakeAppSession(), nil },
+		History:   hist,
+		Follow:    func(ctx context.Context, _ string, _ func(string)) { <-ctx.Done() },
+		CmdExe:    "cmd.exe",
+		DataDir:   plainTmp,
+		CtrlCWait: time.Millisecond,
+	})
+	t.Cleanup(func() { mgr.CloseAll() })
+
+	app, _ := newReadyApp(t, state.State{}, hist)
+	app.mgr = mgr
+	app.brainRoot = brainRoot
+
+	var mu sync.Mutex
+	var rawEvents []map[string]any
+	app.emitFn = func(name string, payload any) {
+		if name != "pane:git" {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if m, ok := payload.(map[string]any); ok {
+			rawEvents = append(rawEvents, m)
+		}
+	}
+
+	singlePane, _, err := mgr.Restore("conv-single", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.RefreshGit(singlePane.ID)
+	app.gitMu.Lock()
+	singleCache := app.gitCache[singlePane.ID]
+	app.gitMu.Unlock()
+	if singleCache.tracker.Offset != 0 {
+		t.Fatalf("single-repo tracker.Offset = %d, want 0 (skip transcript without linked worktrees)", singleCache.tracker.Offset)
+	}
+	if len(rawEvents) != 1 || rawEvents[0]["branch"] != "main" || rawEvents[0]["hasWorktrees"] != false {
+		t.Fatalf("single-repo events = %#v", rawEvents)
+	}
+
+	// Part 2: Two panes in the same main repo independently track different worktrees.
+	repo, _, wtADir, _, wtBDir, _ := setupRepoWithWorktrees(t)
+	if err := hist.Upsert(history.Record{Key: "conv-a", ConvID: "conv-a", Name: "repo-a", Dir: repo}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hist.Upsert(history.Record{Key: "conv-b", ConvID: "conv-b", Name: "repo-b", Dir: repo}); err != nil {
+		t.Fatal(err)
+	}
+	writeTranscriptToolCall(t, brainRoot, "conv-a", "edit_file", "Path", filepath.Join(wtADir, "app.go"))
+	writeTranscriptToolCall(t, brainRoot, "conv-b", "run_command", "CommandLine", "cd .worktrees/wt-b && go test ./...")
+
+	paneA, _, err := mgr.Restore("conv-a", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paneB, _, err := mgr.Restore("conv-b", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawEvents = nil
+	app.RefreshGit(paneA.ID)
+	app.RefreshGit(paneB.ID)
+	if len(rawEvents) != 2 {
+		t.Fatalf("multi-pane events = %#v, want 2", rawEvents)
+	}
+	if rawEvents[0]["id"] != paneA.ID || rawEvents[0]["branch"] != "feat/a" || rawEvents[0]["isWorktree"] != true || rawEvents[0]["manual"] != false || rawEvents[0]["hasWorktrees"] != true {
+		t.Fatalf("paneA event = %#v", rawEvents[0])
+	}
+	if rawEvents[1]["id"] != paneB.ID || rawEvents[1]["branch"] != "feat/b" || rawEvents[1]["isWorktree"] != true || rawEvents[1]["manual"] != false || rawEvents[1]["hasWorktrees"] != true {
+		t.Fatalf("paneB event = %#v", rawEvents[1])
+	}
+
+	// Removing wt-a falls paneA back to main without affecting paneB.
+	if err := os.RemoveAll(wtADir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(repo, ".git", "worktrees", "wt-a")); err != nil {
+		t.Fatal(err)
+	}
+	app.RefreshGit(paneA.ID)
+	app.RefreshGit(paneB.ID)
+	if len(rawEvents) != 3 {
+		t.Fatalf("after wt-a removal events = %#v, want 3 (only paneA changed)", rawEvents)
+	}
+	if rawEvents[2]["id"] != paneA.ID || rawEvents[2]["branch"] != "main" || rawEvents[2]["isWorktree"] != false {
+		t.Fatalf("paneA fallback event = %#v", rawEvents[2])
+	}
+	_ = wtBDir
+}
+
+func TestListAndSelectGitWorktree_ManualOverrideAndAutoReset(t *testing.T) {
+	repo, mainGitDir, wtADir, wtAGitDir, wtBDir, wtBGitDir := setupRepoWithWorktrees(t)
+	tmp := t.TempDir()
+	brainRoot := filepath.Join(tmp, "brain")
+	hist, err := history.Open(filepath.Join(tmp, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hist.Upsert(history.Record{Key: "conv-wt", ConvID: "conv-wt", Name: "repo", Dir: repo}); err != nil {
+		t.Fatal(err)
+	}
+	mgr := pane.New(pane.Deps{
+		Start:     func(pty.Options) (pty.Session, error) { return newFakeAppSession(), nil },
+		History:   hist,
+		Follow:    func(ctx context.Context, _ string, _ func(string)) { <-ctx.Done() },
+		CmdExe:    "cmd.exe",
+		DataDir:   tmp,
+		CtrlCWait: time.Millisecond,
+	})
+	t.Cleanup(func() { mgr.CloseAll() })
+
+	app, _ := newReadyApp(t, state.State{}, hist)
+	app.mgr = mgr
+	app.brainRoot = brainRoot
+
+	var mu sync.Mutex
+	var gitEvents []map[string]any
+	app.emitFn = func(name string, payload any) {
+		if name != "pane:git" {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if m, ok := payload.(map[string]any); ok {
+			gitEvents = append(gitEvents, m)
+		}
+	}
+
+	agyPane, _, err := mgr.Restore("conv-wt", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainPane, err := mgr.Create(repo, pane.ModePlain, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtStartupPane, err := mgr.Create(wtADir, pane.ModePlain, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	agyList, err := app.ListGitWorktrees(agyPane.ID)
+	if err != nil {
+		t.Fatalf("ListGitWorktrees(agy) error: %v", err)
+	}
+	if !agyList.CanAuto || agyList.Mode != "auto" || len(agyList.Items) != 3 {
+		t.Fatalf("agyList = %+v", agyList)
+	}
+
+	plainList, err := app.ListGitWorktrees(plainPane.ID)
+	if err != nil {
+		t.Fatalf("ListGitWorktrees(plain) error: %v", err)
+	}
+	if plainList.CanAuto {
+		t.Fatalf("plainList.CanAuto = true, want false")
+	}
+
+	// Starting directly in a linked worktree lists main + sibling worktrees and defaults to startup worktree.
+	wtList, err := app.ListGitWorktrees(wtStartupPane.ID)
+	if err != nil {
+		t.Fatalf("ListGitWorktrees(wtStartup) error: %v", err)
+	}
+	if !gitinfo.SameGitDir(wtList.StartupGitDir, wtAGitDir) || !gitinfo.SameGitDir(wtList.ActiveGitDir, wtAGitDir) || len(wtList.Items) != 3 {
+		t.Fatalf("wtStartup list = %+v", wtList)
+	}
+
+	// Manual pin to wt-b overrides transcript updates.
+	if err := app.SelectGitWorktree(agyPane.ID, wtBGitDir); err != nil {
+		t.Fatalf("SelectGitWorktree(wt-b) error: %v", err)
+	}
+	if len(gitEvents) == 0 || gitEvents[len(gitEvents)-1]["branch"] != "feat/b" || gitEvents[len(gitEvents)-1]["manual"] != true {
+		t.Fatalf("after manual select gitEvents = %#v", gitEvents)
+	}
+	writeTranscriptToolCall(t, brainRoot, "conv-wt", "edit_file", "Path", filepath.Join(wtADir, "main.go"))
+	app.RefreshGit(agyPane.ID)
+	if gitEvents[len(gitEvents)-1]["branch"] != "feat/b" {
+		t.Fatalf("manual pin overridden by transcript: %#v", gitEvents)
+	}
+
+	// Invalid gitDir rejected.
+	if err := app.SelectGitWorktree(agyPane.ID, filepath.Join(tmp, "bogus")); err == nil {
+		t.Fatal("SelectGitWorktree(invalid) = nil, want error")
+	}
+
+	// Resetting to auto picks up transcript's wt-a.
+	if err := app.SelectGitWorktree(agyPane.ID, ""); err != nil {
+		t.Fatalf("SelectGitWorktree(auto) error: %v", err)
+	}
+	last := gitEvents[len(gitEvents)-1]
+	if last["branch"] != "feat/a" || last["manual"] != false || last["isWorktree"] != true {
+		t.Fatalf("after reset to auto last event = %#v", last)
+	}
+
+	// Manual pin to a worktree that gets deleted falls back automatically.
+	if err := app.SelectGitWorktree(plainPane.ID, wtBGitDir); err != nil {
+		t.Fatalf("SelectGitWorktree(plain, wt-b) error: %v", err)
+	}
+	if err := os.RemoveAll(wtBDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(wtBGitDir); err != nil {
+		t.Fatal(err)
+	}
+	app.RefreshGit(plainPane.ID)
+	last = gitEvents[len(gitEvents)-1]
+	if last["id"] != plainPane.ID || last["branch"] != "main" || last["manual"] != false {
+		t.Fatalf("after pinned worktree deletion last = %#v", last)
+	}
+	_ = mainGitDir
+}
+
+func TestRefreshGit_TransientReadFailurePreservesBranch(t *testing.T) {
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	gitDir := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := newTestPaneManager(t)
+	p, err := mgr.Create(repo, pane.ModePlain, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app, _ := newReadyApp(t, state.State{}, nil)
+	app.mgr = mgr
+	app.headRetryDelay = time.Millisecond
+
+	var mu sync.Mutex
+	var branches []string
+	app.emitFn = func(name string, payload any) {
+		if name != "pane:git" {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		branches = append(branches, toStringPayload(payload)["branch"])
+	}
+
+	// Initial read succeeds -> "main".
+	app.RefreshGit(p.ID)
+	if !reflect.DeepEqual(branches, []string{"main"}) {
+		t.Fatalf("initial branches = %#v, want [main]", branches)
+	}
+
+	// First read fails transiently, retry succeeds with "feat/x" -> no empty flicker.
+	calls := 0
+	app.readBranchFn = func(string) (string, error) {
+		calls++
+		if calls == 1 {
+			return "", errors.New("sharing violation")
+		}
+		return "feat/x", nil
+	}
+	app.RefreshGit(p.ID)
+	if !reflect.DeepEqual(branches, []string{"main", "feat/x"}) {
+		t.Fatalf("after transient retry branches = %#v, want [main, feat/x]", branches)
+	}
+
+	// Persistent transient failure while .git directory still exists preserves "feat/x" without clearing.
+	app.readBranchFn = func(string) (string, error) {
+		return "", errors.New("sharing violation")
+	}
+	app.RefreshGit(p.ID)
+	if !reflect.DeepEqual(branches, []string{"main", "feat/x"}) {
+		t.Fatalf("after persistent transient failure branches = %#v, want unchanged [main, feat/x]", branches)
+	}
+
+	// Genuine .git removal emits clearing event "".
+	app.readBranchFn = nil
+	if err := os.RemoveAll(gitDir); err != nil {
+		t.Fatal(err)
+	}
+	app.RefreshGit(p.ID)
+	if !reflect.DeepEqual(branches, []string{"main", "feat/x", ""}) {
+		t.Fatalf("after .git removal branches = %#v, want [main, feat/x, \"\"]", branches)
+	}
+}
+
+func TestEmitterConvTriggersAsyncRefreshGit(t *testing.T) {
+	repo, _, wtADir, _, _, _ := setupRepoWithWorktrees(t)
+	tmp := t.TempDir()
+	brainRoot := filepath.Join(tmp, "brain")
+	writeTranscriptToolCall(t, brainRoot, "conv-live", "edit_file", "Path", filepath.Join(wtADir, "app.go"))
+
+	hist, err := history.Open(filepath.Join(tmp, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, _ := newReadyApp(t, state.State{}, hist)
+	app.brainRoot = brainRoot
+
+	convCh := make(chan string, 1)
+	gitCh := make(chan string, 4)
+	app.emitFn = func(name string, payload any) {
+		switch name {
+		case "pane:conv":
+			if m, ok := payload.(map[string]string); ok {
+				convCh <- m["convId"]
+			}
+		case "pane:git":
+			gitCh <- toStringPayload(payload)["branch"]
+		}
+	}
+
+	triggerConv := make(chan string, 1)
+	mgr := pane.New(pane.Deps{
+		Start:   func(pty.Options) (pty.Session, error) { return newFakeAppSession(), nil },
+		History: hist,
+		Events:  emitter{app},
+		Follow: func(ctx context.Context, _ string, onChange func(string)) {
+			select {
+			case id := <-triggerConv:
+				onChange(id)
+			case <-ctx.Done():
+			}
+			<-ctx.Done()
+		},
+		CmdExe:    "cmd.exe",
+		DataDir:   tmp,
+		CtrlCWait: time.Millisecond,
+	})
+	t.Cleanup(func() { mgr.CloseAll() })
+	app.mgr = mgr
+
+	if _, err := mgr.Create(repo, pane.ModeAgy, 80, 24); err != nil {
+		t.Fatal(err)
+	}
+	triggerConv <- "conv-live"
+
+	select {
+	case got := <-convCh:
+		if got != "conv-live" {
+			t.Fatalf("pane:conv = %q, want conv-live", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for pane:conv")
+	}
+
+	select {
+	case b := <-gitCh:
+		if b != "feat/a" {
+			t.Fatalf("pane:git after pane:conv = %q, want feat/a", b)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for async pane:git after pane:conv")
 	}
 }

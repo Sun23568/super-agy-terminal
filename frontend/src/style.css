@@ -144,6 +144,14 @@ body.resizing-col, body.resizing-col * { cursor: row-resize !important; user-sel
 .composer:focus { outline: none; }
 .composer-input { flex: 1; min-height: 96px; height: 160px; resize: none; padding: 8px 10px; background: #0c0c0c; color: #ddd; border: 1px solid #444; border-radius: 4px; font-family: Consolas, "Microsoft YaHei UI", monospace; font-size: 13px; line-height: 1.45; outline: none; }
 .composer-input:focus { border-color: #666; }
+.composer-attachments { display: flex; flex-wrap: nowrap; gap: 6px; overflow-x: auto; padding: 2px 0; }
+.composer-attachments.hidden { display: none; }
+.composer-chip { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; max-width: 190px; padding: 3px 6px 3px 4px; background: #242424; border: 1px solid #3c3c3c; border-radius: 4px; }
+.composer-thumb { width: 28px; height: 28px; object-fit: cover; border-radius: 3px; background: #0c0c0c; flex: 0 0 auto; }
+.composer-chip-name { font-size: 12px; color: #ccc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-chip-remove { background: transparent; border: none; color: #aaa; cursor: pointer; font-size: 14px; line-height: 1; padding: 0 2px; border-radius: 3px; }
+.composer-chip-remove:hover:not(:disabled) { color: #fff; background: #3a3a3a; }
+.composer-chip-remove:disabled { opacity: 0.4; cursor: default; }
 .composer-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .toast.info { background: #2d3748; border: 1px solid #4a5568; }
 

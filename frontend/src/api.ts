@@ -17,6 +17,7 @@ export type FileOpenRule = { ext: string; mode: FileOpenMode }
 export type FileOpenConfig = { defaultMode: FileOpenMode; dirMode: FileOpenMode; rules: FileOpenRule[] }
 export type { GitWorktreeItem, GitWorktreeList, PaneGitPayload } from './git-branch'
 import type { GitWorktreeList } from './git-branch'
+export type SavedClipboardImage = { winPath: string; wslPath: string; size: number }
 
 declare global {
   interface Window {
@@ -53,6 +54,8 @@ export const api = {
   selectGitWorktree: (id: string, gitDir: string): Promise<void> => app().SelectGitWorktree(id, gitDir),
   resolvePaths: (paneId: string, candidates: string[]): Promise<string[]> => app().ResolvePaths(paneId, candidates),
   openInEditor: (path: string, line: number, col: number): Promise<void> => app().OpenInEditor(path, line, col),
+  saveClipboardImage: (mimeType: string, dataBase64: string): Promise<SavedClipboardImage> =>
+    app().SaveClipboardImage(mimeType, dataBase64),
 }
 
 export function onEvent<T>(name: string, cb: (payload: T) => void) {

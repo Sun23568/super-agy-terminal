@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -1689,5 +1690,34 @@ func TestListGitWorktrees_HonorsTimeoutDuringTranscriptScan(t *testing.T) {
 	}
 	if elapsed > 300*time.Millisecond {
 		t.Fatalf("ListGitWorktrees blocked %v on transcript scan, want timeout near 25ms", elapsed)
+	}
+}
+
+func TestSaveClipboardImageBinding(t *testing.T) {
+	app, _ := newReadyApp(t, state.State{}, nil)
+	clipDir := filepath.Join(t.TempDir(), "clipboard")
+	app.clipDir = clipDir
+	app.nowFn = func() time.Time { return time.Date(2026, 12, 3, 20, 30, 0, 0, time.UTC) }
+	app.clipToWSLFn = func(p string) (string, error) {
+		return "/mnt/c/Users/test/AppData/Local/superTer/clipboard/" + filepath.Base(p), nil
+	}
+
+	pngBytes := []byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0}
+	got, err := app.SaveClipboardImage("image/png", base64.StdEncoding.EncodeToString(pngBytes))
+	if err != nil {
+		t.Fatalf("SaveClipboardImage unexpected error: %v", err)
+	}
+	if !strings.HasPrefix(got.WinPath, clipDir) || !strings.HasSuffix(got.WinPath, ".png") {
+		t.Fatalf("unexpected WinPath: %q", got.WinPath)
+	}
+	if !strings.HasPrefix(got.WSLPath, "/mnt/c/Users/test/AppData/Local/superTer/clipboard/clip-") {
+		t.Fatalf("unexpected WSLPath: %q", got.WSLPath)
+	}
+	if got.Size != int64(len(pngBytes)) {
+		t.Fatalf("Size = %d, want %d", got.Size, len(pngBytes))
+	}
+
+	if _, err := app.SaveClipboardImage("image/png", base64.StdEncoding.EncodeToString([]byte("not-img"))); err == nil {
+		t.Fatal("expected error for invalid image payload")
 	}
 }

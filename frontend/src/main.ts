@@ -10,8 +10,10 @@ import { SnippetPalette } from './snippet-palette'
 import { Composer } from './composer'
 import { FileOpenSettings } from './file-open-settings'
 import { formatDropped } from './drop-paths'
+import { pasteClipboardToPane } from './clipboard-paste'
 import { FONT_DEFAULT } from './font'
-import { sendPaneText } from './send-text'
+import { sendPaneComposerMessage, sendPaneText } from './send-text'
+import type { ComposerAttachment } from './composer-model'
 import { STATUS_ENABLED, clearUnread, onTick, titleSummary } from './status'
 
 const main = document.getElementById('main')!
@@ -50,7 +52,7 @@ const snippetPalette = new SnippetPalette(
 document.body.append(snippetPalette.el)
 const composer = new Composer({
   rectOf: (id) => views.get(id)?.el.getBoundingClientRect() ?? null,
-  send: (id, text) => sendText(id, text, true),
+  send: (id, text, attachments) => sendComposerMessage(id, text, attachments),
   toast: (msg, kind) => toast(msg, kind),
   onOpen: () => {
     main.inert = true
@@ -561,8 +563,16 @@ async function copySelection() {
 }
 
 async function paste() {
-  const text = await navigator.clipboard.readText()
-  if (focused && text) views.get(focused)?.term.paste(text)
+  await pasteClipboardToPane({
+    targetId: focused,
+    getPane: (id) => {
+      const v = views.get(id)
+      return v ? { mode: v.info.mode, term: v.term } : undefined
+    },
+    clipboard: navigator.clipboard,
+    saveClipboardImage: (mimeType, dataBase64) => api.saveClipboardImage(mimeType, dataBase64),
+    toast: (msg, kind) => toast(msg, kind),
+  })
 }
 
 // ---------- snippets & composer ----------
@@ -573,6 +583,12 @@ async function paste() {
  */
 async function sendText(id: string, text: string, submit: boolean): Promise<boolean> {
   return sendPaneText(views, (paneId, data) => api.writePane(paneId, data), id, text, submit)
+}
+
+async function sendComposerMessage(id: string, text: string, attachments: ComposerAttachment[]): Promise<boolean> {
+  const v = views.get(id)
+  if (!v) return false
+  return sendPaneComposerMessage(views, (paneId, data) => api.writePane(paneId, data), id, v.info.mode, text, attachments)
 }
 
 function errorText(err: unknown): string {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"superter/internal/clipimg"
 	"superter/internal/filelink"
 	"superter/internal/gitinfo"
 	"superter/internal/history"
@@ -108,6 +109,9 @@ type App struct {
 	statTimeout time.Duration
 	pathMu      sync.Mutex
 	pathCache   map[pathCacheKey]pathCacheEntry
+
+	clipDir     string
+	clipToWSLFn func(string) (string, error)
 }
 
 type RestoreResult struct {
@@ -153,7 +157,11 @@ func (a *App) startup(ctx context.Context) {
 	dataDir := paths.DataDir()
 	panesDir := filepath.Join(dataDir, "panes")
 	shimDir := filepath.Join(dataDir, "shim")
+	a.clipDir = filepath.Join(dataDir, "clipboard")
 	os.MkdirAll(panesDir, 0o755)
+	go func(dir string) {
+		_ = clipimg.Cleanup(dir, a.now(), clipimg.DefaultMaxAge, clipimg.DefaultMaxFiles)
+	}(a.clipDir)
 	a.statePath = filepath.Join(dataDir, "state.json")
 	a.st = state.Load(a.statePath)
 
@@ -1186,6 +1194,21 @@ func (a *App) OpenInEditor(winPath string, line, col int) error {
 		}
 	}
 	return nil
+}
+
+// SaveClipboardImage validates and atomically writes a base64-encoded clipboard image
+// into %LOCALAPPDATA%\superTer\clipboard and returns both Windows and WSL paths.
+func (a *App) SaveClipboardImage(mimeType, dataBase64 string) (clipimg.SavedImage, error) {
+	a.wait()
+	dir := a.clipDir
+	if dir == "" {
+		dir = filepath.Join(paths.DataDir(), "clipboard")
+	}
+	toWSL := a.clipToWSLFn
+	if toWSL == nil {
+		toWSL = paths.WinToWSL
+	}
+	return clipimg.Save(dir, mimeType, dataBase64, a.now, toWSL)
 }
 
 func (a *App) now() time.Time {

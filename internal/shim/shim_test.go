@@ -25,8 +25,11 @@ func TestLocateAgyFallback(t *testing.T) {
 func TestContentExact(t *testing.T) {
 	want := "@echo off\r\n" +
 		"setlocal DisableDelayedExpansion\r\n" +
+		`if defined SUPERTER_STATE_FILE >"%SUPERTER_STATE_FILE%" echo running` + "\r\n" +
 		`call "C:\Users\sunyanzhao\AppData\Local\agy\launch\agy.cmd" --log-file "/mnt/c/Users/sunyanzhao/AppData/Local/superTer/panes/%SUPERTER_PANE_ID%.log" %*` + "\r\n" +
-		"exit /b %errorlevel%\r\n"
+		`set "EC=%errorlevel%"` + "\r\n" +
+		`if defined SUPERTER_STATE_FILE >"%SUPERTER_STATE_FILE%" echo exited` + "\r\n" +
+		"exit /b %EC%\r\n"
 	got := Content(`C:\Users\sunyanzhao\AppData\Local\agy\launch\agy.cmd`, "/mnt/c/Users/sunyanzhao/AppData/Local/superTer/panes")
 	if got != want {
 		t.Fatalf("got:\n%q\nwant:\n%q", got, want)
@@ -56,5 +59,28 @@ func TestLogPaths(t *testing.T) {
 	}
 	if got := LogPathWin(`C:\x`, "p1"); got != filepath.Join(`C:\x`, "panes", "p1.log") {
 		t.Fatal(got)
+	}
+	if got := StatePathWin(`C:\x`, "p1"); got != filepath.Join(`C:\x`, "panes", "p1.state") {
+		t.Fatal(got)
+	}
+}
+
+func TestReadState(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "p1.state")
+	if got := ReadState(p); got != "" {
+		t.Fatalf("missing file got %q, want empty", got)
+	}
+	if err := os.WriteFile(p, []byte("  RUNNING \r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadState(p); got != "running" {
+		t.Fatalf("got %q, want running", got)
+	}
+	if err := os.WriteFile(p, []byte("exited\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadState(p); got != "exited" {
+		t.Fatalf("got %q, want exited", got)
 	}
 }

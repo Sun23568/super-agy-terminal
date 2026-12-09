@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import { findCandidates } from './link-detect'
+import { findCandidates, findWebUrls } from './link-detect'
 
 describe('findCandidates', () => {
   test('detects single-line and wrapped paths on row 0 from spec example', () => {
@@ -371,5 +371,93 @@ describe('findCandidates', () => {
 
     expect(findCandidates(indentedBox, 0, 80)).toContainEqual(expectedIndented)
     expect(findCandidates(indentedBox, 1, 80)).toContainEqual(expectedIndented)
+  })
+})
+
+describe('findWebUrls', () => {
+  test('detects http/https URLs with query, fragment, ports, IPv6, and wide CJK offsets', () => {
+    expect(findWebUrls(['打开 https://example.com/a?b=1&c=2#top。'], 0, 80)).toEqual([
+      {
+        url: 'https://example.com/a?b=1&c=2#top',
+        start: { row: 0, col: 5 },
+        end: { row: 0, col: 37 },
+      },
+    ])
+
+    expect(findWebUrls(['服务地址：http://[::1]:8080/health，本地 http://localhost:5173/'], 0, 80)).toEqual([
+      {
+        url: 'http://[::1]:8080/health',
+        start: { row: 0, col: 10 },
+        end: { row: 0, col: 33 },
+      },
+      {
+        url: 'http://localhost:5173/',
+        start: { row: 0, col: 41 },
+        end: { row: 0, col: 62 },
+      },
+    ])
+  })
+
+  test('strips trailing punctuation while preserving balanced parentheses inside URLs', () => {
+    expect(findWebUrls(['(https://example.com/docs)'], 0, 80)).toEqual([
+      {
+        url: 'https://example.com/docs',
+        start: { row: 0, col: 1 },
+        end: { row: 0, col: 24 },
+      },
+    ])
+
+    expect(findWebUrls(['看 https://en.wikipedia.org/wiki/Go_(programming_language).'], 0, 80)).toEqual([
+      {
+        url: 'https://en.wikipedia.org/wiki/Go_(programming_language)',
+        start: { row: 0, col: 3 },
+        end: { row: 0, col: 57 },
+      },
+    ])
+
+    expect(findWebUrls(['[文档](https://example.com/a(1)/b), `https://a.dev/x`;'], 0, 80)).toEqual([
+      {
+        url: 'https://example.com/a(1)/b',
+        start: { row: 0, col: 7 },
+        end: { row: 0, col: 32 },
+      },
+      {
+        url: 'https://a.dev/x',
+        start: { row: 0, col: 37 },
+        end: { row: 0, col: 51 },
+      },
+    ])
+  })
+
+  test('stitches multi-line wrapped URLs at terminal edge and inside TUI box borders', () => {
+    const wrapped = [
+      'Login: https://auth.example.com/oauth',
+      '/authorize?client_id=abc&state=123',
+      'done',
+    ]
+    const expected = {
+      url: 'https://auth.example.com/oauth/authorize?client_id=abc&state=123',
+      start: { row: 0, col: 7 },
+      end: { row: 1, col: 33 },
+    }
+    expect(findWebUrls(wrapped, 0, 37)).toEqual([expected])
+    expect(findWebUrls(wrapped, 1, 37)).toEqual([expected])
+    expect(findWebUrls(wrapped, 2, 37)).toEqual([])
+
+    const boxed = ['│ https://example.com/very- │', '│ long/path/page.html       │']
+    const expectedBoxed = {
+      url: 'https://example.com/very-long/path/page.html',
+      start: { row: 0, col: 2 },
+      end: { row: 1, col: 20 },
+    }
+    expect(findWebUrls(boxed, 0, 80)).toEqual([expectedBoxed])
+    expect(findWebUrls(boxed, 1, 80)).toEqual([expectedBoxed])
+  })
+
+  test('ignores bare schemes, non-http protocols, and out-of-range rows', () => {
+    expect(findWebUrls(['https:// http:/// ftp://a.com file:///D:/a.go vscode://file/a'], 0, 80)).toEqual([])
+    expect(findWebUrls([], 0, 80)).toEqual([])
+    expect(findWebUrls(['https://example.com'], -1, 80)).toEqual([])
+    expect(findWebUrls(['https://example.com'], 1, 80)).toEqual([])
   })
 })

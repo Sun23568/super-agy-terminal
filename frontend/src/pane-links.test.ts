@@ -5,6 +5,8 @@ import {
   LINK_CACHE_TTL_MS,
   createPaneLinks,
   dedupeOverlapping,
+  isLinkOpenClick,
+  isOscLinkSupported,
   parseOscFileUri,
   toBufferRange,
   type BufferLike,
@@ -272,12 +274,18 @@ describe('createPaneLinks', () => {
       },
     ])
 
-    result![0].activate({} as MouseEvent, result![0].text)
+    // Plain left-click without Ctrl must not open the file.
+    result![0].activate({ ctrlKey: false } as MouseEvent, result![0].text)
+    await new Promise((r) => setTimeout(r, 10))
+    expect(openInEditor).not.toHaveBeenCalled()
+
+    // Ctrl+click opens the file at line/col.
+    result![0].activate({ ctrlKey: true } as MouseEvent, result![0].text)
     await vi.waitFor(() => {
       expect(openInEditor).toHaveBeenCalledWith('D:\\proj\\app.go', 12, 3)
     })
 
-    result![2].activate({} as MouseEvent, result![2].text)
+    result![2].activate({ ctrlKey: true } as MouseEvent, result![2].text)
     await vi.waitFor(() => {
       expect(openInEditor).toHaveBeenCalledWith('D:\\proj\\.worktrees\\feat-branch\\README.md', 0, 0)
     })
@@ -302,13 +310,13 @@ describe('createPaneLinks', () => {
     const result = await provideLinksAsync(links.provideLinks, 1)
     expect(result).toHaveLength(1)
 
-    result![0].activate({} as MouseEvent, result![0].text)
+    result![0].activate({ ctrlKey: true } as MouseEvent, result![0].text)
     await vi.waitFor(() => {
       expect(toasts).toEqual(['无法用系统默认程序打开：D:\\proj\\a.xlsx'])
     })
 
     nextReject = '为防止误运行，已拦截用系统默认程序打开：D:\\proj\\a.exe'
-    result![0].activate({} as MouseEvent, result![0].text)
+    result![0].activate({ ctrlKey: true } as MouseEvent, result![0].text)
     await vi.waitFor(() => {
       expect(toasts).toEqual([
         '无法用系统默认程序打开：D:\\proj\\a.xlsx',
@@ -317,7 +325,7 @@ describe('createPaneLinks', () => {
     })
 
     nextReject = '   '
-    result![0].activate({} as MouseEvent, result![0].text)
+    result![0].activate({ ctrlKey: true } as MouseEvent, result![0].text)
     await vi.waitFor(() => {
       expect(toasts).toEqual([
         '无法用系统默认程序打开：D:\\proj\\a.xlsx',
@@ -472,26 +480,172 @@ describe('createPaneLinks', () => {
       onToast: (m) => toasts.push(m),
     })
 
+    const ctrlClick = { ctrlKey: true } as MouseEvent
+    const plainClick = { ctrlKey: false } as MouseEvent
+
+    // Plain click without Ctrl is ignored even for valid file:// links.
+    await links.activateOscLink('file:///mnt/d/a.md#L10-L20', plainClick)
+    expect(resolvePaths).not.toHaveBeenCalled()
+    expect(openInEditor).not.toHaveBeenCalled()
+
     // Non-file:// protocols ignored without backend calls
-    await links.activateOscLink('https://example.com/a.md#L10')
-    await links.activateOscLink('javascript:alert(1)')
+    await links.activateOscLink('https://example.com/a.md#L10', ctrlClick)
+    await links.activateOscLink('javascript:alert(1)', ctrlClick)
     expect(resolvePaths).not.toHaveBeenCalled()
 
     // Non-existent file:// resolves to "" and does not open or toast
-    await links.activateOscLink('file:///mnt/d/missing.md#L5')
+    await links.activateOscLink('file:///mnt/d/missing.md#L5', ctrlClick)
     expect(resolvePaths).toHaveBeenCalledWith('p1', ['file:///mnt/d/missing.md'])
     expect(openInEditor).not.toHaveBeenCalled()
     expect(toasts).toEqual([])
 
-    // Existing file:// with #L10-L20 opens in VS Code at line 10
-    await links.activateOscLink('file:///mnt/d/a.md#L10-L20')
+    // Existing file:// with #L10-L20 opens in VS Code at line 10 on Ctrl+click
+    await links.activateOscLink('file:///mnt/d/a.md#L10-L20', ctrlClick)
     expect(resolvePaths).toHaveBeenLastCalledWith('p1', ['file:///mnt/d/a.md'])
     expect(openInEditor).toHaveBeenCalledWith('D:\\a.md', 10, 0)
     expect(toasts).toEqual([])
 
     // Failure in openInEditor emits toast
     failOpen = true
-    await links.activateOscLink('file:///mnt/d/a.md#L10-L20')
+    await links.activateOscLink('file:///mnt/d/a.md#L10-L20', ctrlClick)
     expect(toasts).toEqual(['无法用 VS Code 打开：D:\\a.md'])
+  })
+
+  test('isLinkOpenClick requires ctrlKey and link hover/leave hooks fire', async () => {
+    expect(isLinkOpenClick({ ctrlKey: true })).toBe(true)
+    expect(isLinkOpenClick({ ctrlKey: false })).toBe(false)
+    expect(isLinkOpenClick(undefined)).toBe(false)
+
+    const onHoverLink = vi.fn()
+    const onLeaveLink = vi.fn()
+    const links = createPaneLinks({
+      paneId: 'p1',
+      getBuffer: () => mockBuffer(['app.go:8']),
+      getCols: () => 80,
+      isDisposed: () => false,
+      resolvePaths: async () => ['D:\\proj\\app.go'],
+      openInEditor: async () => {},
+      onHoverLink,
+      onLeaveLink,
+    })
+
+    const result = await provideLinksAsync(links.provideLinks, 1)
+    const ev = { clientX: 120, clientY: 80 } as MouseEvent
+    result![0].hover?.(ev, 'app.go')
+    expect(onHoverLink).toHaveBeenCalledWith(ev, 'D:\\proj\\app.go')
+    result![0].leave?.(ev, 'app.go')
+    expect(onLeaveLink).toHaveBeenCalledTimes(1)
+  })
+
+  test('opens OSC 8 http/https links via openExternalUrl on Ctrl+click, ignores dangerous schemes, and supports hover check', async () => {
+    expect(isOscLinkSupported('https://example.com/a')).toBe(true)
+    expect(isOscLinkSupported('http://localhost:8080')).toBe(true)
+    expect(isOscLinkSupported('file:///mnt/d/a.md#L10')).toBe(true)
+    expect(isOscLinkSupported('javascript:alert(1)')).toBe(false)
+    expect(isOscLinkSupported('mailto:a@b.com')).toBe(false)
+    expect(isOscLinkSupported('https://')).toBe(false)
+
+    const resolvePaths = vi.fn(async () => [''])
+    const openInEditor = vi.fn(async () => {})
+    let failExternal = false
+    const openExternalUrl = vi.fn(async () => {
+      if (failExternal) throw new Error('无法在浏览器打开：https://example.com/fail')
+    })
+    const toasts: string[] = []
+
+    const links = createPaneLinks({
+      paneId: 'p1',
+      getBuffer: () => mockBuffer([]),
+      getCols: () => 80,
+      isDisposed: () => false,
+      resolvePaths,
+      openInEditor,
+      openExternalUrl,
+      onToast: (m) => toasts.push(m),
+    })
+
+    const ctrlClick = { ctrlKey: true } as MouseEvent
+    const plainClick = { ctrlKey: false } as MouseEvent
+
+    await links.activateOscLink('https://example.com/docs', plainClick)
+    expect(openExternalUrl).not.toHaveBeenCalled()
+
+    await links.activateOscLink('javascript:alert(1)', ctrlClick)
+    await links.activateOscLink('mailto:a@b.com', ctrlClick)
+    expect(openExternalUrl).not.toHaveBeenCalled()
+
+    await links.activateOscLink('https://example.com/docs?q=1#top', ctrlClick)
+    expect(resolvePaths).not.toHaveBeenCalled()
+    expect(openInEditor).not.toHaveBeenCalled()
+    expect(openExternalUrl).toHaveBeenCalledWith('https://example.com/docs?q=1#top')
+
+    failExternal = true
+    await links.activateOscLink('https://example.com/fail', ctrlClick)
+    expect(toasts).toEqual(['无法在浏览器打开：https://example.com/fail'])
+  })
+
+  test('detects plain-text web URLs without resolvePaths IPC, mixes with file links, and deduplicates wrapped overlaps', async () => {
+    const resolvePaths = vi.fn(async (_id: string, cands: string[]) =>
+      cands.map((c) => (c === 'app.go' ? 'D:\\proj\\app.go' : '')),
+    )
+    const openInEditor = vi.fn(async () => {})
+    const openExternalUrl = vi.fn(async () => {})
+    const onHoverLink = vi.fn()
+
+    // 1. Web URL only line: zero resolvePaths IPC calls.
+    const webOnly = createPaneLinks({
+      paneId: 'p1',
+      getBuffer: () => mockBuffer(['打开 https://example.com/home 查看']),
+      getCols: () => 80,
+      isDisposed: () => false,
+      resolvePaths,
+      openInEditor,
+      openExternalUrl,
+      onHoverLink,
+    })
+
+    const webLinks = await provideLinksAsync(webOnly.provideLinks, 1)
+    expect(resolvePaths).not.toHaveBeenCalled()
+    expect(webLinks).toHaveLength(1)
+    expect(webLinks![0].text).toBe('https://example.com/home')
+
+    const hoverEv = { clientX: 50, clientY: 30 } as MouseEvent
+    webLinks![0].hover?.(hoverEv, webLinks![0].text)
+    expect(onHoverLink).toHaveBeenCalledWith(hoverEv, 'https://example.com/home')
+
+    webLinks![0].activate({ ctrlKey: false } as MouseEvent, webLinks![0].text)
+    await new Promise((r) => setTimeout(r, 10))
+    expect(openExternalUrl).not.toHaveBeenCalled()
+
+    webLinks![0].activate({ ctrlKey: true } as MouseEvent, webLinks![0].text)
+    await vi.waitFor(() => {
+      expect(openExternalUrl).toHaveBeenCalledWith('https://example.com/home')
+    })
+
+    // 2. Mixed line: both web URL and local file link work together.
+    const mixed = createPaneLinks({
+      paneId: 'p1',
+      getBuffer: () => mockBuffer(['参考 https://a.dev/doc 和 app.go:9']),
+      getCols: () => 80,
+      isDisposed: () => false,
+      resolvePaths,
+      openInEditor,
+      openExternalUrl,
+    })
+    const mixedLinks = await provideLinksAsync(mixed.provideLinks, 1)
+    expect(mixedLinks?.map((l) => l.text)).toEqual(['https://a.dev/doc', 'app.go'])
+
+    // 3. Wrapped URL ending on row 2 whose tail looks like existing 'app.go': full wrapped URL wins!
+    const wrappedOverlap = createPaneLinks({
+      paneId: 'p1',
+      getBuffer: () => mockBuffer(['https://github.com/org/repo/blob/main/', 'app.go']),
+      getCols: () => 38,
+      isDisposed: () => false,
+      resolvePaths,
+      openInEditor,
+      openExternalUrl,
+    })
+    const row2Links = await provideLinksAsync(wrappedOverlap.provideLinks, 2)
+    expect(row2Links?.map((l) => l.text)).toEqual(['https://github.com/org/repo/blob/main/app.go'])
   })
 })

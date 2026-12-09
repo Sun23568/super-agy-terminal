@@ -32,8 +32,11 @@ func Content(realAgy, logDirWSL string) string {
 	lines := []string{
 		"@echo off",
 		"setlocal DisableDelayedExpansion",
+		`if defined SUPERTER_STATE_FILE >"%SUPERTER_STATE_FILE%" echo running`,
 		`call "` + realAgy + `" --log-file "` + strings.TrimRight(logDirWSL, "/") + `/%SUPERTER_PANE_ID%.log" %*`,
-		"exit /b %errorlevel%",
+		`set "EC=%errorlevel%"`,
+		`if defined SUPERTER_STATE_FILE >"%SUPERTER_STATE_FILE%" echo exited`,
+		"exit /b %EC%",
 	}
 	return strings.Join(lines, "\r\n") + "\r\n"
 }
@@ -57,4 +60,17 @@ func LogPathWSL(logDirWSL, paneID string) string {
 
 func LogPathWin(dataDir, paneID string) string {
 	return filepath.Join(dataDir, "panes", paneID+".log")
+}
+
+func StatePathWin(dataDir, paneID string) string {
+	return filepath.Join(dataDir, "panes", paneID+".state")
+}
+
+// ReadState reads a pane's shim state marker ("running", "exited", or "").
+func ReadState(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(string(data)))
 }

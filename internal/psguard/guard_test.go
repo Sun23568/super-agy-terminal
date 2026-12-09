@@ -31,3 +31,26 @@ func TestPidReuseLoop(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+func TestHasDescendant(t *testing.T) {
+	procs := []Proc{
+		{100, 1, "cmd.exe"},
+		{101, 100, "cmd.exe"},
+		{102, 101, "WSL.EXE"},
+		{200, 1, "cmd.exe"},
+		{300, 1, "explorer.exe"},
+		{301, 300, "wsl.exe"},
+		{5, 6, "a.exe"},
+		{6, 5, "wsl.exe"},
+	}
+	got := HasDescendant(procs, []uint32{100, 200}, "wsl.exe")
+	if !got[100] {
+		t.Fatalf("expected root 100 to have wsl.exe descendant, got %+v", got)
+	}
+	if got[200] {
+		t.Fatalf("expected root 200 not to have wsl.exe descendant, got %+v", got)
+	}
+	if got[300] {
+		t.Fatalf("unexpected non-root 300 in %+v", got)
+	}
+}

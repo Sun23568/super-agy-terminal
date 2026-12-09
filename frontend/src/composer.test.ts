@@ -462,4 +462,44 @@ describe('Composer clipboard images', () => {
     await flush()
     expect(send).toHaveBeenCalledTimes(1)
   })
+
+  test('clear wipes text, revokes attachments, drops saved draft, and discards stale in-flight paste', async () => {
+    let resolvePending!: (v: { winPath: string; wslPath: string; size: number }) => void
+    saveClipboardImage
+      .mockImplementationOnce(async () => ({ winPath: 'C:\\clip\\a.png', wslPath: '/mnt/c/clip/a.png', size: 4 }))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolvePending = resolve
+          }),
+      )
+
+    const { composer, input, strip } = await setupComposer()
+    composer.show('p1')
+    input.value = '一段输错的话\n第二行'
+    input.dispatchEvent(makePasteEvent('', new Blob([new Uint8Array([1, 2])], { type: 'image/png' })))
+    await flush()
+    expect(strip.querySelectorAll('.composer-chip')).toHaveLength(1)
+
+    // Start a second async paste that is still pending when clear() runs.
+    input.dispatchEvent(makePasteEvent('', new Blob([new Uint8Array([3, 4])], { type: 'image/png' })))
+    await flush()
+    composer.clear()
+
+    expect(input.value).toBe('')
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview-1')
+    expect(strip.classList.contains('hidden')).toBe(true)
+    expect(doc.activeElement).toBe(input)
+
+    // Late resolution of pre-clear paste must not re-attach an image.
+    resolvePending({ winPath: 'C:\\clip\\late.png', wslPath: '/mnt/c/clip/late.png', size: 4 })
+    await flush()
+    expect(strip.querySelectorAll('.composer-chip')).toHaveLength(0)
+
+    // Reopening the pane must stay empty (draft removed).
+    composer.hide()
+    composer.show('p1')
+    expect(input.value).toBe('')
+    expect(strip.querySelectorAll('.composer-chip')).toHaveLength(0)
+  })
 })

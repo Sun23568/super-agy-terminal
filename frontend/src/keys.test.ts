@@ -2,7 +2,7 @@ import { describe, expect, test } from 'vitest'
 import { actionFor, isModalAllowedAction, type Action } from './keys'
 
 describe('isModalAllowedAction', () => {
-  test.each<Action>(['openDir', 'history'])(
+  test.each<Action>(['openDir', 'changeDir', 'history'])(
     'returns true for %s when modal is open',
     (action) => {
       expect(isModalAllowedAction(action)).toBe(true)
@@ -17,13 +17,16 @@ describe('isModalAllowedAction', () => {
     'zoom',
     'copy',
     'paste',
+    'palette',
+    'composer',
+    'openSettings',
+    'usage',
+    'clearInput',
+    'resumePane',
     'focusLeft',
     'focusRight',
     'focusUp',
     'focusDown',
-    'palette',
-    'composer',
-    'openSettings',
     'fontUp',
     'fontDown',
     'fontReset',
@@ -47,6 +50,10 @@ describe('actionFor new shortcuts', () => {
     ['NumpadSubtract', 'fontDown'],
     ['Digit0', 'fontReset'],
     ['Numpad0', 'fontReset'],
+    ['Backspace', 'clearInput'],
+    ['KeyG', 'changeDir'],
+    ['KeyR', 'resumePane'],
+    ['KeyU', 'usage'],
   ])('Ctrl+Shift+%s maps to %s', (code, action) => {
     expect(actionFor(key(code))).toBe(action)
   })

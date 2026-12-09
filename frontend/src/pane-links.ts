@@ -1,5 +1,5 @@
 import type { IBufferRange, ILink } from '@xterm/xterm'
-import { findCandidates, type Candidate, type Cell } from './link-detect'
+import { findCandidates, findWebUrls, parseValidWebUrl, type Candidate, type Cell, type WebUrlCandidate } from './link-detect'
 
 export const LINK_CACHE_TTL_MS = 30_000
 export const LINK_CACHE_MAX_ENTRIES = 128
@@ -21,8 +21,16 @@ export type PaneLinksDeps = {
   isDisposed: () => boolean
   resolvePaths: (paneId: string, candidates: string[]) => Promise<string[]>
   openInEditor: (path: string, line: number, col: number) => Promise<void>
+  openExternalUrl?: (url: string) => Promise<void>
+  onHoverLink?: (event: MouseEvent, resolved: string) => void
+  onLeaveLink?: () => void
   onToast?: (msg: string) => void
   now?: () => number
+}
+
+/** Returns true only when the user holds Ctrl while clicking a terminal file link. */
+export function isLinkOpenClick(event?: Pick<MouseEvent, 'ctrlKey'>): boolean {
+  return Boolean(event?.ctrlKey)
 }
 
 const OSC_FILE_SCHEME_RE = /^file:\/\//i
@@ -130,17 +138,59 @@ export function parseOscFileUri(uri: string): { path: string; line: number; col:
   return { path: pathPart, line, col }
 }
 
+/** Reports whether an OSC 8 URI is supported for opening (either file:// or http(s)://). */
+export function isOscLinkSupported(uri: string): boolean {
+  return parseOscFileUri(uri) !== null || parseValidWebUrl(uri) !== null
+}
+
+type CachedLinkItem =
+  | { kind: 'file'; start: Cell; end: Cell; candidate: ResolvedCandidate }
+  | { kind: 'web'; start: Cell; end: Cell; candidate: WebUrlCandidate }
+
+function dedupeCombined(files: ResolvedCandidate[], webs: WebUrlCandidate[], cols: number): CachedLinkItem[] {
+  const dedupedFiles = dedupeOverlapping(files, cols)
+  const combined: CachedLinkItem[] = [
+    ...webs.map((candidate): CachedLinkItem => ({ kind: 'web', start: candidate.start, end: candidate.end, candidate })),
+    ...dedupedFiles.map((candidate): CachedLinkItem => ({ kind: 'file', start: candidate.start, end: candidate.end, candidate })),
+  ]
+  if (combined.length <= 1) return combined
+
+  let maxCol = 0
+  for (const item of combined) {
+    if (item.start.col > maxCol) maxCol = item.start.col
+    if (item.end.col > maxCol) maxCol = item.end.col
+  }
+  const stride = Math.max(cols, maxCol + 1, 1)
+  const spanOf = (item: CachedLinkItem): number =>
+    item.end.row * stride + item.end.col - (item.start.row * stride + item.start.col) + 1
+
+  const byPriority = combined.slice().sort((a, b) => {
+    const spanDiff = spanOf(b) - spanOf(a)
+    if (spanDiff !== 0) return spanDiff
+    if (a.kind !== b.kind) return a.kind === 'web' ? -1 : 1
+    return compareCells(a.start, b.start)
+  })
+
+  const accepted: CachedLinkItem[] = []
+  for (const item of byPriority) {
+    if (accepted.some((kept) => rangesOverlap(item, kept))) continue
+    accepted.push(item)
+  }
+  accepted.sort((a, b) => compareCells(a.start, b.start))
+  return accepted
+}
+
 type CacheEntry = {
-  items: ResolvedCandidate[]
+  items: CachedLinkItem[]
   expiresAt: number
 }
 
-/** Creates per-pane terminal link provider and OSC 8 file:// handler with a 30s window cache. */
+/** Creates per-pane terminal link provider and OSC 8 file:// + http(s):// handler with a 30s window cache. */
 export function createPaneLinks(deps: PaneLinksDeps) {
   const now = deps.now ?? Date.now
   const cache = new Map<string, CacheEntry>()
 
-  const storeCache = (key: string, items: ResolvedCandidate[], ts: number) => {
+  const storeCache = (key: string, items: CachedLinkItem[], ts: number) => {
     cache.delete(key)
     if (cache.size >= LINK_CACHE_MAX_ENTRIES) {
       for (const [k, v] of cache) {
@@ -168,14 +218,60 @@ export function createPaneLinks(deps: PaneLinksDeps) {
     }
   }
 
-  const toLinks = (items: ResolvedCandidate[], startIdx: number): ILink[] =>
-    items.map((item) => ({
-      range: toBufferRange(item, startIdx),
-      text: item.path,
-      activate: () => {
-        void openResolved(item.resolved, item.line, item.col)
-      },
-    }))
+  const openExternal = async (url: string): Promise<void> => {
+    if (deps.isDisposed() || !deps.openExternalUrl) return
+    try {
+      await deps.openExternalUrl(url)
+    } catch (err) {
+      if (!deps.isDisposed()) {
+        const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : ''
+        const msg = raw.trim()
+        deps.onToast?.(msg || '无法打开：' + url)
+      }
+    }
+  }
+
+  const toLinks = (items: CachedLinkItem[], startIdx: number): ILink[] =>
+    items.map((item) => {
+      if (item.kind === 'web') {
+        const url = item.candidate.url
+        return {
+          range: toBufferRange(item, startIdx),
+          text: url,
+          activate: (event) => {
+            if (!isLinkOpenClick(event)) return
+            void openExternal(url)
+          },
+          hover: (event) => {
+            deps.onHoverLink?.(event, url)
+          },
+          leave: () => {
+            deps.onLeaveLink?.()
+          },
+          dispose: () => {
+            deps.onLeaveLink?.()
+          },
+        }
+      }
+      const c = item.candidate
+      return {
+        range: toBufferRange(c, startIdx),
+        text: c.path,
+        activate: (event) => {
+          if (!isLinkOpenClick(event)) return
+          void openResolved(c.resolved, c.line, c.col)
+        },
+        hover: (event) => {
+          deps.onHoverLink?.(event, c.resolved)
+        },
+        leave: () => {
+          deps.onLeaveLink?.()
+        },
+        dispose: () => {
+          deps.onLeaveLink?.()
+        },
+      }
+    })
 
   const provideLinks = (bufferLineNumber: number, cb: (links: ILink[] | undefined) => void): void => {
     if (deps.isDisposed()) {
@@ -209,10 +305,12 @@ export function createPaneLinks(deps: PaneLinksDeps) {
       cache.delete(cacheKey)
     }
 
+    const webUrls = findWebUrls(lines, row, cols)
     const candidates = findCandidates(lines, row, cols)
     if (candidates.length === 0) {
-      storeCache(cacheKey, [], currentNow)
-      cb(undefined)
+      const items = dedupeCombined([], webUrls, cols)
+      storeCache(cacheKey, items, currentNow)
+      cb(items.length > 0 ? toLinks(items, startIdx) : undefined)
       return
     }
 
@@ -223,7 +321,8 @@ export function createPaneLinks(deps: PaneLinksDeps) {
       try {
         resolvedPaths = await deps.resolvePaths(deps.paneId, uniquePaths)
       } catch {
-        cb(undefined)
+        const webOnly = dedupeCombined([], webUrls, cols)
+        cb(webOnly.length > 0 ? toLinks(webOnly, startIdx) : undefined)
         return
       }
       if (deps.isDisposed()) {
@@ -247,14 +346,21 @@ export function createPaneLinks(deps: PaneLinksDeps) {
         }
       }
 
-      const items = dedupeOverlapping(existing, cols)
+      const items = dedupeCombined(existing, webUrls, cols)
       storeCache(cacheKey, items, now())
       cb(items.length > 0 ? toLinks(items, startIdx) : undefined)
     })()
   }
 
-  const activateOscLink = async (uri: string): Promise<void> => {
-    if (deps.isDisposed()) return
+  const activateOscLink = async (uri: string, event?: Pick<MouseEvent, 'ctrlKey'>): Promise<void> => {
+    if (deps.isDisposed() || !isLinkOpenClick(event)) return
+
+    const webUrl = parseValidWebUrl(uri)
+    if (webUrl) {
+      await openExternal(webUrl)
+      return
+    }
+
     const parsed = parseOscFileUri(uri)
     if (!parsed) return
 

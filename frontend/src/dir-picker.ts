@@ -1,10 +1,12 @@
 import { api } from './api'
 import {
   clampActiveIndex,
+  dirPickerLabels,
   filterDirItems,
   moveActiveIndex,
   toDirItems,
   type DirItem,
+  type DirPickerPurpose,
   type PickerMode,
 } from './dir-picker-model'
 
@@ -16,6 +18,7 @@ function formatError(err: unknown): string {
 export class DirPicker {
   readonly el: HTMLElement
   private dialog: HTMLElement
+  private titleEl: HTMLElement
   private recentTab: HTMLButtonElement
   private addTab: HTMLButtonElement
   private recentPanel: HTMLElement
@@ -28,6 +31,8 @@ export class DirPicker {
   private errorEl: HTMLElement
 
   private mode: PickerMode = 'recent'
+  private purpose: DirPickerPurpose = 'new'
+  private customPick: ((dir: string) => void) | null = null
   private allItems: DirItem[] = []
   private filtered: DirItem[] = []
   private activeIndex = -1
@@ -65,6 +70,7 @@ export class DirPicker {
     const title = document.createElement('span')
     title.className = 'dir-picker-title'
     title.textContent = '选择目录'
+    this.titleEl = title
 
     const tabs = document.createElement('div')
     tabs.className = 'dir-picker-tabs'
@@ -166,12 +172,23 @@ export class DirPicker {
     this.el.append(this.dialog)
   }
 
-  toggle() {
-    this.open ? this.hide() : this.show('recent')
+  toggle(opts?: { purpose?: DirPickerPurpose; onPick?: (dir: string) => void }) {
+    const nextPurpose = opts?.purpose ?? 'new'
+    if (this.open && this.purpose === nextPurpose) {
+      this.hide()
+      return
+    }
+    this.show('recent', opts)
   }
 
-  show(mode: PickerMode = 'recent') {
+  show(mode: PickerMode = 'recent', opts?: { purpose?: DirPickerPurpose; onPick?: (dir: string) => void }) {
     const wasOpen = this.open
+    this.purpose = opts?.purpose ?? 'new'
+    this.customPick = opts?.onPick ?? null
+    const labels = dirPickerLabels(this.purpose)
+    this.titleEl.textContent = labels.title
+    this.dialog.setAttribute('aria-label', labels.title)
+    this.openBtn.textContent = labels.submitLabel
     this.open = true
     this.el.classList.remove('hidden')
     if (!wasOpen) this.onOpen?.()
@@ -184,6 +201,7 @@ export class DirPicker {
   hide() {
     if (!this.open) return
     this.open = false
+    this.customPick = null
     this.el.classList.add('hidden')
     this.onClose()
   }
@@ -380,8 +398,9 @@ export class DirPicker {
   }
 
   private pickDir(dir: string) {
+    const handler = this.customPick ?? this.onPick
     this.hide()
-    this.onPick(dir)
+    handler(dir)
   }
 
   private async submitPath() {

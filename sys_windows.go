@@ -3,15 +3,21 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
+	"superter/internal/autotitle"
 	"superter/internal/pty"
 )
 
@@ -76,6 +82,112 @@ func killInWSL(sysRoot, distro, logPath string) error {
 		return nil // no matching process
 	}
 	return err
+}
+
+// runAgyUsage runs `cmd.exe /d /c "<realAgy>" usage --json` hidden without PowerShell.
+func runAgyUsage(ctx context.Context, cmdExe, realAgy string) ([]byte, error) {
+	realAgy = strings.TrimSpace(realAgy)
+	if realAgy == "" {
+		return nil, errors.New("未找到 agy.cmd")
+	}
+	cmd := exec.CommandContext(ctx, cmdExe)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow,
+		CmdLine:       fmt.Sprintf(`"%s" /d /c ""%s" usage --json"`, cmdExe, realAgy),
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		if msg != "" {
+			return stdout.Bytes(), fmt.Errorf("%w: %s", err, msg)
+		}
+		return stdout.Bytes(), err
+	}
+	return stdout.Bytes(), nil
+}
+
+// execTitleCmd runs cmd with process-tree cancellation (hidden taskkill.exe /F /T /PID, zero PowerShell)
+// and WaitDelay so grandchild processes holding inherited stdout/stderr handles cannot block cmd.Run().
+func execTitleCmd(_ context.Context, cmd *exec.Cmd) ([]byte, error) {
+	cmd.WaitDelay = 2 * time.Second
+	taskkillExe := "taskkill.exe"
+	if dir := filepath.Dir(cmd.Path); dir != "" && dir != "." {
+		cand := filepath.Join(dir, "taskkill.exe")
+		if _, err := os.Stat(cand); err == nil {
+			taskkillExe = cand
+		}
+	}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		tk := exec.Command(taskkillExe, "/F", "/T", "/PID", strconv.Itoa(cmd.Process.Pid))
+		tk.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+		_ = tk.Run()
+		return cmd.Process.Kill()
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	if runErr != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		if msg != "" {
+			return stdout.Bytes(), fmt.Errorf("%w: %s", runErr, msg)
+		}
+		return stdout.Bytes(), runErr
+	}
+	return stdout.Bytes(), nil
+}
+
+// runAgyTitle runs hidden `cmd.exe /d /c "<realAgy>" --disable-slash-commands --input-format stream-json --output-format stream-json --print-timeout 45s`
+// in an isolated neutral workDir without PowerShell, passing the single-turn prompt via UTF-8 stdin.
+func runAgyTitle(ctx context.Context, cmdExe, realAgy, workDir, prompt string) ([]byte, error) {
+	realAgy = strings.TrimSpace(realAgy)
+	if realAgy == "" {
+		return nil, errors.New("未找到 agy.cmd")
+	}
+	input, err := autotitle.BuildStreamJSONInput(prompt)
+	if err != nil {
+		return nil, err
+	}
+	if workDir != "" {
+		_ = os.MkdirAll(workDir, 0o755)
+	}
+
+	execOnce := func(model string) ([]byte, error) {
+		args := "--disable-slash-commands --input-format stream-json --output-format stream-json --print-timeout 45s"
+		if model != "" {
+			args = "--model " + model + " " + args
+		}
+		cmd := exec.CommandContext(ctx, cmdExe)
+		if workDir != "" {
+			cmd.Dir = workDir
+		}
+		cmd.Stdin = bytes.NewReader(input)
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			HideWindow:    true,
+			CreationFlags: createNoWindow,
+			CmdLine:       fmt.Sprintf(`"%s" /d /c ""%s" %s"`, cmdExe, realAgy, args),
+		}
+		return execTitleCmd(ctx, cmd)
+	}
+
+	out, err := execOnce(preferredTitleModel)
+	if ctx.Err() == nil && isModelSelectionError(out, err) {
+		return execOnce("")
+	}
+	return out, err
 }
 
 func statWinPath(winPath string) (os.FileInfo, error) {

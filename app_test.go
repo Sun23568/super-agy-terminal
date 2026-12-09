@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -18,8 +19,10 @@ import (
 	"superter/internal/gitinfo"
 	"superter/internal/history"
 	"superter/internal/pane"
+	"superter/internal/psguard"
 	"superter/internal/pty"
 	"superter/internal/state"
+	"superter/internal/usage"
 )
 
 func newReadyApp(t *testing.T, st state.State, hist *history.Store) (*App, string) {
@@ -1719,5 +1722,527 @@ func TestSaveClipboardImageBinding(t *testing.T) {
 
 	if _, err := app.SaveClipboardImage("image/png", base64.StdEncoding.EncodeToString([]byte("not-img"))); err == nil {
 		t.Fatal("expected error for invalid image payload")
+	}
+}
+
+func TestChangePaneDirRefreshesGitPathsAndRecentDirs(t *testing.T) {
+	tmp := t.TempDir()
+	repoDir := filepath.Join(tmp, "repoA")
+	plainDir := filepath.Join(tmp, "plainB")
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(plainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "old.txt"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plainDir, "new.txt"), []byte("b"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hist, err := history.Open(filepath.Join(tmp, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, _ := newReadyApp(t, state.State{}, hist)
+	var mu sync.Mutex
+	type rawEv struct {
+		name    string
+		payload any
+	}
+	var events []rawEv
+	app.emitFn = func(name string, payload any) {
+		mu.Lock()
+		events = append(events, rawEv{name: name, payload: payload})
+		mu.Unlock()
+	}
+	mgr := pane.New(pane.Deps{
+		Start:     func(pty.Options) (pty.Session, error) { return newFakeAppSession(), nil },
+		History:   hist,
+		Events:    emitter{app},
+		Follow:    func(ctx context.Context, _ string, _ func(string)) { <-ctx.Done() },
+		CmdExe:    "cmd.exe",
+		DataDir:   tmp,
+		CtrlCWait: time.Millisecond,
+	})
+	t.Cleanup(func() { mgr.CloseAll() })
+	app.mgr = mgr
+
+	info, err := app.CreatePane(repoDir, string(pane.ModeAgy), 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.RefreshGit(info.ID)
+	if got := app.ResolvePaths(info.ID, []string{"old.txt"}); got[0] == "" {
+		t.Fatalf("expected old.txt to resolve before ChangePaneDir, got %#v", got)
+	}
+
+	// Invalid dir rejected.
+	if _, err := app.ChangePaneDir(info.ID, filepath.Join(tmp, "missing"), 80, 24); err == nil {
+		t.Fatal("expected error for missing directory")
+	}
+
+	// Same dir is a no-op.
+	sameRes, err := app.ChangePaneDir(info.ID, repoDir, 80, 24)
+	if err != nil || sameRes.Changed {
+		t.Fatalf("same dir ChangePaneDir = (%+v, %v), want Changed=false", sameRes, err)
+	}
+
+	// Switch from Git repo to non-Git dir clears branch, invalidates path cache, records recent dir, emits restarted.
+	res, err := app.ChangePaneDir(info.ID, plainDir, 90, 28)
+	if err != nil {
+		t.Fatalf("ChangePaneDir error: %v", err)
+	}
+	if !res.Changed || res.Pane.Dir != plainDir || res.Pane.ID != info.ID {
+		t.Fatalf("ChangePaneDir res = %+v", res)
+	}
+	if recent := app.ListRecentDirs(); len(recent) == 0 || recent[0] != plainDir {
+		t.Fatalf("ListRecentDirs() = %#v, want %q first", recent, plainDir)
+	}
+	// ResolvePaths now uses plainDir (new.txt exists, old.txt cleared).
+	resolved := app.ResolvePaths(info.ID, []string{"old.txt", "new.txt"})
+	if resolved[0] != "" || resolved[1] == "" {
+		t.Fatalf("ResolvePaths after dir switch = %#v", resolved)
+	}
+	// Verify pane:restarted and clearing pane:git (branch="") were emitted.
+	mu.Lock()
+	defer mu.Unlock()
+	sawRestarted := false
+	lastGitBranch := "unset"
+	for _, ev := range events {
+		if ev.name == "pane:restarted" {
+			sawRestarted = true
+		}
+		if ev.name == "pane:git" {
+			if m, ok := ev.payload.(map[string]any); ok {
+				if b, ok := m["branch"].(string); ok {
+					lastGitBranch = b
+				}
+			}
+		}
+	}
+	if !sawRestarted {
+		t.Fatalf("expected pane:restarted event, got %#v", events)
+	}
+	if lastGitBranch != "" {
+		t.Fatalf("expected last pane:git branch to be cleared to \"\", got %q", lastGitBranch)
+	}
+}
+
+func TestGuardOnceAndResumePaneBinding(t *testing.T) {
+	tmp := t.TempDir()
+	os.MkdirAll(filepath.Join(tmp, "panes"), 0o755)
+	hist, err := history.Open(filepath.Join(tmp, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, _ := newReadyApp(t, state.State{}, hist)
+	var mu sync.Mutex
+	var agyStates []map[string]string
+	var alerts []string
+	app.emitFn = func(name string, payload any) {
+		mu.Lock()
+		defer mu.Unlock()
+		if name == "pane:agy-state" {
+			if m, ok := payload.(map[string]string); ok {
+				agyStates = append(agyStates, m)
+			}
+		}
+		if name == "pane:alert" {
+			if m, ok := payload.(map[string]string); ok {
+				alerts = append(alerts, m["message"])
+			}
+		}
+	}
+
+	var procsMu sync.Mutex
+	procs := []psguard.Proc{{PID: 1, PPID: 0, Exe: "cmd.exe"}, {PID: 2, PPID: 1, Exe: "wsl.exe"}}
+	app.snapshotFn = func() ([]psguard.Proc, error) {
+		procsMu.Lock()
+		defer procsMu.Unlock()
+		return append([]psguard.Proc(nil), procs...), nil
+	}
+
+	mgr := pane.New(pane.Deps{
+		Start:     func(pty.Options) (pty.Session, error) { return newFakeAppSession(), nil },
+		History:   hist,
+		Events:    emitter{app},
+		HasWSL:    app.hasWSLForPID,
+		Follow:    func(ctx context.Context, _ string, _ func(string)) { <-ctx.Done() },
+		CmdExe:    "cmd.exe",
+		DataDir:   tmp,
+		CtrlCWait: time.Millisecond,
+	})
+	t.Cleanup(func() { mgr.CloseAll() })
+	app.mgr = mgr
+
+	info, err := app.CreatePane(tmp, string(pane.ModeAgy), 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reported := map[uint32]bool{}
+
+	// Tick 1: wsl.exe running -> agy-state running; ResumePane(force=false) returns AlreadyRunning=true.
+	app.guardOnce(reported)
+	resRun, err := app.ResumePane(info.ID, 80, 24, false)
+	if err != nil || !resRun.AlreadyRunning {
+		t.Fatalf("ResumePane while running = (%+v, %v), want AlreadyRunning=true", resRun, err)
+	}
+
+	// Remove wsl.exe and add powershell.exe to verify both checks work in the same snapshot.
+	procsMu.Lock()
+	procs = []psguard.Proc{{PID: 1, PPID: 0, Exe: "cmd.exe"}, {PID: 3, PPID: 1, Exe: "powershell.exe"}}
+	procsMu.Unlock()
+	app.guardOnce(reported)
+	app.guardOnce(reported)
+
+	mu.Lock()
+	gotStates := append([]map[string]string(nil), agyStates...)
+	gotAlerts := append([]string(nil), alerts...)
+	mu.Unlock()
+	if len(gotAlerts) != 1 {
+		t.Fatalf("expected 1 powershell alert, got %#v", gotAlerts)
+	}
+	if len(gotStates) == 0 || gotStates[len(gotStates)-1]["state"] != "exited" {
+		t.Fatalf("expected agy-state exited, got %#v", gotStates)
+	}
+
+	// ResumePane now restarts cleanly in-place.
+	resOK, err := app.ResumePane(info.ID, 80, 24, false)
+	if err != nil || resOK.AlreadyRunning || resOK.Pane.ID != info.ID {
+		t.Fatalf("ResumePane after exit = (%+v, %v)", resOK, err)
+	}
+}
+
+func TestGetUsageBinding(t *testing.T) {
+	app, _ := newReadyApp(t, state.State{}, nil)
+	app.nowFn = func() time.Time { return time.Date(2026, 12, 8, 8, 35, 0, 0, time.UTC) }
+	app.runUsageFn = func(context.Context) ([]byte, error) {
+		return []byte(`{"status":"SUCCESS","response":"ok","command":{"name":"usage","data":{"description":"d","groups":[{"name":"Gemini Models","buckets":[{"id":"g-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.8,"reset_time":"2026-12-08T12:00:00Z"}]}]}}}`), nil
+	}
+
+	rep, err := app.GetUsage()
+	if err != nil {
+		t.Fatalf("GetUsage error: %v", err)
+	}
+	if len(rep.Groups) != 1 || rep.Groups[0].Buckets[0].RemainingFraction != 0.8 {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+	var _ usage.Report = rep
+
+	app.runUsageFn = func(context.Context) ([]byte, error) {
+		return []byte("auth failed"), errors.New("exit status 1")
+	}
+	if _, err := app.GetUsage(); err == nil {
+		t.Fatal("expected error when usage command fails")
+	}
+}
+
+func TestAppAutoTitleLifecycle(t *testing.T) {
+	tmp := t.TempDir()
+	brainRoot := filepath.Join(tmp, "brain")
+	workDir := filepath.Join(tmp, "proj")
+	os.MkdirAll(workDir, 0o755)
+	os.MkdirAll(filepath.Join(tmp, "panes"), 0o755)
+
+	hist, err := history.Open(filepath.Join(tmp, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, _ := newReadyApp(t, state.State{}, hist)
+	app.brainRoot = brainRoot
+
+	type renamedEv struct {
+		id   string
+		name string
+	}
+	var evMu sync.Mutex
+	var renames []renamedEv
+	app.emitFn = func(event string, payload any) {
+		if event == "pane:renamed" {
+			if m, ok := payload.(map[string]string); ok {
+				evMu.Lock()
+				renames = append(renames, renamedEv{id: m["id"], name: m["name"]})
+				evMu.Unlock()
+			}
+		}
+	}
+
+	var followMu sync.Mutex
+	follows := map[string]func(string){}
+	mgr := pane.New(pane.Deps{
+		Start:   func(pty.Options) (pty.Session, error) { return newFakeAppSession(), nil },
+		History: hist,
+		Events:  emitter{app},
+		Follow: func(ctx context.Context, path string, onChange func(string)) {
+			followMu.Lock()
+			follows[path] = onChange
+			followMu.Unlock()
+			<-ctx.Done()
+		},
+		CmdExe:    "cmd.exe",
+		DataDir:   tmp,
+		CtrlCWait: time.Millisecond,
+	})
+	t.Cleanup(func() { mgr.CloseAll() })
+	app.mgr = mgr
+
+	writeTranscript := func(convID string, userMsgs ...string) {
+		p := app.transcriptPath(convID)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		for i, msg := range userMsgs {
+			fmt.Fprintf(&b, `{"step_index":%d,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\n%s\n</USER_REQUEST>"}`+"\n", i, msg)
+		}
+		if err := os.WriteFile(p, []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	waitRename := func(paneID, want string) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			evMu.Lock()
+			for _, ev := range renames {
+				if ev.id == paneID && ev.name == want {
+					evMu.Unlock()
+					return
+				}
+			}
+			evMu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+		}
+		evMu.Lock()
+		defer evMu.Unlock()
+		t.Fatalf("timed out waiting for pane:renamed(%s, %q), got %+v", paneID, want, renames)
+	}
+
+	var sumMu sync.Mutex
+	var prompts []string
+	var blockConv2 chan struct{}
+	var startedConv2 chan struct{}
+	app.runTitleFn = func(ctx context.Context, prompt string) ([]byte, error) {
+		sumMu.Lock()
+		prompts = append(prompts, prompt)
+		blk := blockConv2
+		st2 := startedConv2
+		sumMu.Unlock()
+
+		if strings.Contains(prompt, "手动拦截测试") && blk != nil {
+			close(st2)
+			select {
+			case <-blk:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		count := strings.Count(prompt, "[第")
+		title := fmt.Sprintf("标题%d", count)
+		if strings.Contains(prompt, "旧记录问题1") {
+			title = "旧记录总结"
+		}
+		return []byte(fmt.Sprintf(`{"event":"result","result":{"status":"SUCCESS","response":"%s\n"}}`, title)), nil
+	}
+	app.initAutoTitle()
+
+	triggerConv := func(paneID, convID string) {
+		t.Helper()
+		logPath := filepath.Join(tmp, "panes", paneID+".log")
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			followMu.Lock()
+			fn := follows[logPath]
+			followMu.Unlock()
+			if fn != nil {
+				fn(convID)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("follow not registered for %s", logPath)
+	}
+
+	ctx := context.Background()
+
+	// 1. Progressive 1 -> 2 -> 3 auto-titling, then freeze at 4.
+	p1, err := app.CreatePane(workDir, string(pane.ModeAgy), 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	triggerConv(p1.ID, "conv-1")
+
+	writeTranscript("conv-1", "需求一")
+	app.titleSched.Step(ctx)
+	waitRename(p1.ID, "标题1")
+	if rec, ok := hist.Get("conv-1"); !ok || rec.Name != "标题1" || rec.NameSource != "auto" || rec.AutoTitleCount != 1 {
+		t.Fatalf("history after turn 1 = %+v ok=%v", rec, ok)
+	}
+
+	writeTranscript("conv-1", "需求一", "补充二")
+	app.titleSched.Step(ctx)
+	waitRename(p1.ID, "标题2")
+
+	writeTranscript("conv-1", "需求一", "补充二", "最终三")
+	app.titleSched.Step(ctx)
+	waitRename(p1.ID, "标题3")
+	if rec, ok := hist.Get("conv-1"); !ok || rec.Name != "标题3" || rec.NameSource != "auto" || rec.AutoTitleCount != 3 {
+		t.Fatalf("history after turn 3 = %+v ok=%v", rec, ok)
+	}
+
+	writeTranscript("conv-1", "需求一", "补充二", "最终三", "第四条不应重算")
+	app.titleSched.Step(ctx)
+	time.Sleep(30 * time.Millisecond)
+	sumMu.Lock()
+	callsAfter4 := len(prompts)
+	sumMu.Unlock()
+	if callsAfter4 != 3 {
+		t.Fatalf("turn 4 triggered extra summary: calls=%d", callsAfter4)
+	}
+
+	// 2. Manual rename while in-flight prevents auto-title overwrite.
+	sumMu.Lock()
+	blockConv2 = make(chan struct{})
+	startedConv2 = make(chan struct{})
+	sumMu.Unlock()
+	p2, err := app.CreatePane(workDir, string(pane.ModeAgy), 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	triggerConv(p2.ID, "conv-2")
+	writeTranscript("conv-2", "手动拦截测试")
+	app.titleSched.Step(ctx)
+	<-startedConv2
+
+	if err := app.RenamePane(p2.ID, "手工标题"); err != nil {
+		t.Fatal(err)
+	}
+	close(blockConv2)
+	time.Sleep(30 * time.Millisecond)
+	if rec, ok := hist.Get("conv-2"); !ok || rec.Name != "手工标题" || rec.NameSource != "manual" {
+		t.Fatalf("manual rename overwritten: %+v ok=%v", rec, ok)
+	}
+	evMu.Lock()
+	sawManualEvent := false
+	for _, ev := range renames {
+		if ev.id == p2.ID {
+			if ev.name == "手工标题" {
+				sawManualEvent = true
+			} else {
+				evMu.Unlock()
+				t.Fatalf("unexpected auto pane:renamed on manually renamed pane: %+v", ev)
+			}
+		}
+	}
+	evMu.Unlock()
+	if !sawManualEvent {
+		t.Fatal("expected authoritative pane:renamed event for manual rename")
+	}
+
+	// 3. Restoring legacy unnamed history record with 5 turns summarizes once using first 3 turns.
+	if err := hist.Upsert(history.Record{
+		Key:    "conv-old",
+		ConvID: "conv-old",
+		Name:   "proj",
+		Dir:    workDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	writeTranscript("conv-old", "旧记录问题1", "旧记录问题2", "旧记录问题3", "旧记录问题4", "旧记录问题5")
+	restored, err := app.RestoreFromHistory("conv-old", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.titleSched.Step(ctx)
+	waitRename(restored.Pane.ID, "旧记录总结")
+	if rec, ok := hist.Get("conv-old"); !ok || rec.Name != "旧记录总结" || rec.NameSource != "auto" || rec.AutoTitleCount != 3 {
+		t.Fatalf("legacy restored history = %+v ok=%v", rec, ok)
+	}
+	sumMu.Lock()
+	lastPrompt := prompts[len(prompts)-1]
+	sumMu.Unlock()
+	if !strings.Contains(lastPrompt, "旧记录问题3") || strings.Contains(lastPrompt, "旧记录问题4") {
+		t.Fatalf("restored prompt should contain only first 3 turns:\n%s", lastPrompt)
+	}
+}
+
+func TestExecTitleCmdCancelsGrandchildPromptly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+
+	// Spawn a shell that spawns a background grandchild inheriting stdout/stderr pipes.
+	cmd := exec.CommandContext(ctx, "sh", "-c", "sleep 30 & wait")
+	start := time.Now()
+	_, err := execTitleCmd(ctx, cmd)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected cancellation error")
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("execTitleCmd hung waiting on grandchild pipes: elapsed=%v", elapsed)
+	}
+}
+
+func TestOpenExternalURLBinding(t *testing.T) {
+	app, _ := newReadyApp(t, state.State{}, nil)
+	var opened []string
+	var openErr error
+	app.openURLFn = func(u string) error {
+		opened = append(opened, u)
+		return openErr
+	}
+
+	// Valid http and https URLs are trimmed and forwarded to openURLFn.
+	for _, raw := range []string{
+		"https://example.com/path?a=1&b=2#sec",
+		"  http://localhost:3000/test  ",
+		"HTTPS://[::1]:8080/health",
+	} {
+		if err := app.OpenExternalURL(raw); err != nil {
+			t.Fatalf("OpenExternalURL(%q) unexpected error: %v", raw, err)
+		}
+	}
+	wantOpened := []string{
+		"https://example.com/path?a=1&b=2#sec",
+		"http://localhost:3000/test",
+		"HTTPS://[::1]:8080/health",
+	}
+	if !reflect.DeepEqual(opened, wantOpened) {
+		t.Fatalf("opened = %#v, want %#v", opened, wantOpened)
+	}
+
+	// Non-http(s), missing host, empty, or control-char URLs must be rejected without calling openURLFn.
+	opened = nil
+	for _, bad := range []string{
+		"",
+		"   ",
+		"javascript:alert(1)",
+		"file:///C:/Windows/System32/calc.exe",
+		"vscode://file/D:/a.go",
+		"https://",
+		"http:///no-host",
+		"https://example.com/a\nb",
+		"example.com/no-scheme",
+	} {
+		if err := app.OpenExternalURL(bad); err == nil {
+			t.Errorf("OpenExternalURL(%q) expected error, got nil", bad)
+		}
+	}
+	if len(opened) != 0 {
+		t.Fatalf("rejected URLs must not invoke openURLFn, got %#v", opened)
+	}
+
+	// Backend openURL failure surfaces a clear error message.
+	openErr = errors.New("ShellExecuteW failed")
+	err := app.OpenExternalURL("https://example.com")
+	if err == nil || !strings.Contains(err.Error(), "无法在浏览器打开") {
+		t.Fatalf("expected user-facing browser open error, got %v", err)
 	}
 }

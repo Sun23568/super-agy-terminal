@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"superter/internal/autotitle"
 	"superter/internal/clipimg"
 	"superter/internal/filelink"
 	"superter/internal/gitinfo"
@@ -23,6 +25,7 @@ import (
 	"superter/internal/psguard"
 	"superter/internal/shim"
 	"superter/internal/state"
+	"superter/internal/usage"
 )
 
 const wslDistro = "AgentDeck"
@@ -35,6 +38,9 @@ const (
 	defaultHeadRetryDelay = 30 * time.Millisecond
 	pathCacheTTL          = 30 * time.Second
 	pathStatTimeout       = 300 * time.Millisecond
+	usageFetchTimeout     = 25 * time.Second
+	autoTitlePollInterval = 2 * time.Second
+	preferredTitleModel   = "gemini-4-carbon-low"
 )
 
 type gitCacheEntry struct {
@@ -110,13 +116,31 @@ type App struct {
 	pathMu      sync.Mutex
 	pathCache   map[pathCacheKey]pathCacheEntry
 
-	clipDir     string
-	clipToWSLFn func(string) (string, error)
+	clipDir      string
+	clipToWSLFn  func(string) (string, error)
+	snapshotFn   func() ([]psguard.Proc, error)
+	cmdExe       string
+	realAgy      string
+	usageTimeout time.Duration
+	runUsageFn   func(ctx context.Context) ([]byte, error)
+	titleWorkDir string
+	titleSched   *autotitle.Scheduler
+	runTitleFn   func(ctx context.Context, prompt string) ([]byte, error)
 }
 
 type RestoreResult struct {
 	Pane          pane.Info `json:"pane"`
 	FocusExisting bool      `json:"focusExisting"`
+}
+
+type ChangeDirResult struct {
+	Pane    pane.Info `json:"pane"`
+	Changed bool      `json:"changed"`
+}
+
+type ResumeResult struct {
+	Pane           pane.Info `json:"pane"`
+	AlreadyRunning bool      `json:"alreadyRunning"`
 }
 
 func NewApp() *App { return &App{ready: make(chan struct{})} }
@@ -135,13 +159,24 @@ func (e emitter) Data(id string, data []byte) {
 func (e emitter) Exit(id string) {
 	e.a.forgetGit(id)
 	e.a.forgetPaths(id)
+	e.a.forgetAutoTitle(id)
 	e.a.emit("pane:exit", map[string]string{"id": id})
 }
 func (e emitter) Conv(id, convID string) {
 	e.a.emit("pane:conv", map[string]string{"id": id, "convId": convID})
+	e.a.onAutoTitleConv(id, convID)
 	if e.a.mgr != nil {
 		go e.a.RefreshGit(id)
 	}
+}
+func (e emitter) Restarted(info pane.Info, reason string) {
+	e.a.emit("pane:restarted", map[string]any{"pane": info, "reason": reason})
+}
+func (e emitter) AgyState(id string, state pane.AgyState) {
+	e.a.emit("pane:agy-state", map[string]string{"id": id, "state": string(state)})
+}
+func (e emitter) Renamed(id, name string) {
+	e.a.emit("pane:renamed", map[string]string{"id": id, "name": name})
 }
 
 func (a *App) alert(id, msg string) {
@@ -158,7 +193,9 @@ func (a *App) startup(ctx context.Context) {
 	panesDir := filepath.Join(dataDir, "panes")
 	shimDir := filepath.Join(dataDir, "shim")
 	a.clipDir = filepath.Join(dataDir, "clipboard")
+	a.titleWorkDir = filepath.Join(dataDir, "titletmp")
 	os.MkdirAll(panesDir, 0o755)
+	os.MkdirAll(a.titleWorkDir, 0o755)
 	go func(dir string) {
 		_ = clipimg.Cleanup(dir, a.now(), clipimg.DefaultMaxAge, clipimg.DefaultMaxFiles)
 	}(a.clipDir)
@@ -190,13 +227,16 @@ func (a *App) startup(ctx context.Context) {
 	if sysRoot == "" {
 		sysRoot = `C:\Windows`
 	}
+	a.cmdExe = filepath.Join(sysRoot, "System32", "cmd.exe")
+	a.realAgy = realAgy
 	a.mgr = pane.New(pane.Deps{
 		Start:        ptyStart,
 		History:      h,
 		Events:       emitter{a},
 		Now:          time.Now,
 		KillInWSL:    func(p string) error { return killInWSL(sysRoot, wslDistro, p) },
-		CmdExe:       filepath.Join(sysRoot, "System32", "cmd.exe"),
+		HasWSL:       a.hasWSLForPID,
+		CmdExe:       a.cmdExe,
 		BaseEnv:      os.Environ(),
 		ShimDir:      shimDir,
 		DataDir:      dataDir,
@@ -216,11 +256,93 @@ func (a *App) startup(ctx context.Context) {
 	}()
 	go a.guard()
 	go a.pollGit()
+	a.initAutoTitle()
+	go a.titleSched.Run(a.ctx, autoTitlePollInterval)
+}
+
+func (a *App) initAutoTitle() {
+	a.titleSched = autotitle.NewScheduler(autotitle.SchedulerConfig{
+		Candidates: func() []autotitle.Candidate {
+			if a.mgr == nil {
+				return nil
+			}
+			src := a.mgr.AutoTitleCandidates()
+			out := make([]autotitle.Candidate, 0, len(src))
+			for _, c := range src {
+				out = append(out, autotitle.Candidate{
+					PaneID:         c.PaneID,
+					ConvID:         c.ConvID,
+					AutoTitleCount: c.AutoTitleCount,
+				})
+			}
+			return out
+		},
+		TranscriptPath: a.transcriptPath,
+		Summarize: func(ctx context.Context, prompt string) ([]byte, error) {
+			if a.runTitleFn != nil {
+				return a.runTitleFn(ctx, prompt)
+			}
+			return runAgyTitle(ctx, a.cmdExe, a.realAgy, a.titleWorkDir, prompt)
+		},
+		Apply: func(paneID, convID, title string, turnCount int) bool {
+			if a.mgr == nil {
+				return false
+			}
+			return a.mgr.AutoRename(paneID, convID, title, turnCount)
+		},
+		Now: a.now,
+	})
+}
+
+func (a *App) notifyAutoTitle() {
+	if a.titleSched != nil {
+		a.titleSched.Notify()
+	}
+}
+
+func (a *App) onAutoTitleConv(id, convID string) {
+	if a.titleSched != nil {
+		a.titleSched.OnConv(id, convID)
+	}
+}
+
+func (a *App) forgetAutoTitle(id string) {
+	if a.titleSched != nil {
+		a.titleSched.ForgetPane(id)
+	}
+}
+
+func isModelSelectionError(out []byte, err error) bool {
+	var combined strings.Builder
+	if err != nil {
+		combined.WriteString(err.Error())
+		combined.WriteByte('\n')
+	}
+	if len(out) > 0 {
+		combined.Write(out)
+	}
+	s := strings.ToLower(combined.String())
+	return strings.Contains(s, "invalid model") || strings.Contains(s, "unknown model") || strings.Contains(s, "model not found")
+}
+
+func (a *App) snapshotProcs() ([]psguard.Proc, error) {
+	if a.snapshotFn != nil {
+		return a.snapshotFn()
+	}
+	return psguard.Snapshot()
+}
+
+func (a *App) hasWSLForPID(pid uint32) (bool, bool) {
+	procs, err := a.snapshotProcs()
+	if err != nil || len(procs) == 0 {
+		return false, false
+	}
+	return psguard.HasDescendant(procs, []uint32{pid}, "wsl.exe")[pid], true
 }
 
 func (a *App) guard() {
 	reported := map[uint32]bool{}
-	t := time.NewTicker(2 * time.Second)
+	t := time.NewTicker(1 * time.Second)
 	defer t.Stop()
 	for {
 		select {
@@ -228,14 +350,21 @@ func (a *App) guard() {
 			return
 		case <-t.C:
 		}
-		pids := a.mgr.PIDs()
-		if len(pids) == 0 {
-			continue
-		}
-		procs, err := psguard.Snapshot()
-		if err != nil {
-			continue
-		}
+		a.guardOnce(reported)
+	}
+}
+
+func (a *App) guardOnce(reported map[uint32]bool) {
+	if a.mgr == nil {
+		return
+	}
+	pids := a.mgr.PIDs()
+	if len(pids) == 0 {
+		return
+	}
+	procs, err := a.snapshotProcs()
+	snapshotOK := err == nil && len(procs) > 0
+	if snapshotOK {
 		roots := make([]uint32, 0, len(pids))
 		for pid := range pids {
 			roots = append(roots, pid)
@@ -249,7 +378,11 @@ func (a *App) guard() {
 				a.alert(pids[root], fmt.Sprintf("检测到 PowerShell 进程被启动：%s (PID %d)", p.Exe, p.PID))
 			}
 		}
+		hasWSL := psguard.HasDescendant(procs, roots, "wsl.exe")
+		a.mgr.UpdateAgyLiveness(hasWSL, true)
+		return
 	}
+	a.mgr.UpdateAgyLiveness(nil, false)
 }
 
 func (a *App) beforeClose(ctx context.Context) bool {
@@ -338,10 +471,83 @@ func (a *App) CreatePane(dir string, mode string, cols, rows int) (pane.Info, er
 func (a *App) RestoreFromHistory(key string, cols, rows int) (RestoreResult, error) {
 	a.wait()
 	info, focus, err := a.mgr.Restore(key, cols, rows)
-	if err == nil && !focus && info.Dir != "" {
-		a.recordDir(info.Dir)
+	if err == nil && !focus {
+		if info.Dir != "" {
+			a.recordDir(info.Dir)
+		}
+		a.notifyAutoTitle()
 	}
 	return RestoreResult{Pane: info, FocusExisting: focus}, err
+}
+
+// ChangePaneDir switches an existing pane's working directory in-place (carrying over any agy conversation),
+// updates recent dirs, clears cached file paths, and refreshes Git branch state.
+func (a *App) ChangePaneDir(id, dir string, cols, rows int) (ChangeDirResult, error) {
+	a.wait()
+	cleaned, err := a.ValidateDir(dir)
+	if err != nil {
+		return ChangeDirResult{}, err
+	}
+	info, changed, err := a.mgr.ChangeDir(id, cleaned, cols, rows)
+	if err != nil {
+		return ChangeDirResult{}, err
+	}
+	if !changed {
+		return ChangeDirResult{Pane: info, Changed: false}, nil
+	}
+	a.recordDir(cleaned)
+	a.forgetPaths(id)
+	a.resetGitForDirChange(id)
+	a.RefreshGit(id)
+	return ChangeDirResult{Pane: info, Changed: true}, nil
+}
+
+// ResumePane re-enters an agy pane's conversation in-place after agy exited (or unconditionally when force is true).
+func (a *App) ResumePane(id string, cols, rows int, force bool) (ResumeResult, error) {
+	a.wait()
+	info, err := a.mgr.Resume(id, cols, rows, force)
+	if errors.Is(err, pane.ErrAgyRunning) {
+		return ResumeResult{AlreadyRunning: true}, nil
+	}
+	if err != nil {
+		return ResumeResult{}, err
+	}
+	return ResumeResult{Pane: info}, nil
+}
+
+// GetUsage queries `agy usage --json` in the background without opening or interrupting any conversation.
+func (a *App) GetUsage() (usage.Report, error) {
+	a.wait()
+	timeout := a.usageTimeout
+	if timeout <= 0 {
+		timeout = usageFetchTimeout
+	}
+	parent := a.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+
+	var raw []byte
+	var err error
+	if a.runUsageFn != nil {
+		raw, err = a.runUsageFn(ctx)
+	} else {
+		raw, err = runAgyUsage(ctx, a.cmdExe, a.realAgy)
+	}
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return usage.Report{}, errors.New("查询用量超时，请检查代理或网络后重试")
+		}
+		if len(raw) > 0 {
+			if rep, parseErr := usage.ParseOutput(raw, a.now()); parseErr == nil && len(rep.Groups) > 0 {
+				return rep, nil
+			}
+		}
+		return usage.Report{}, fmt.Errorf("查询用量失败：%w", err)
+	}
+	return usage.ParseOutput(raw, a.now())
 }
 
 func (a *App) WritePane(id, data string) error {
@@ -367,7 +573,13 @@ func (a *App) ClosePane(id string) error {
 
 func (a *App) RenamePane(id, name string) error {
 	a.wait()
-	return a.mgr.Rename(id, name)
+	if err := a.mgr.Rename(id, name); err != nil {
+		return err
+	}
+	if strings.TrimSpace(name) != "" {
+		a.forgetAutoTitle(id)
+	}
+	return nil
 }
 
 func (a *App) SetPaneColor(id, color string) error {
@@ -749,6 +961,21 @@ func (a *App) pollGitOnce() {
 func (a *App) forgetGit(id string) {
 	a.gitMu.Lock()
 	delete(a.gitCache, id)
+	a.gitMu.Unlock()
+}
+
+func (a *App) resetGitForDirChange(id string) {
+	a.gitMu.Lock()
+	if entry, ok := a.gitCache[id]; ok {
+		entry.gen++
+		entry.dir = ""
+		entry.gitDir = ""
+		entry.mode = "auto"
+		entry.pinnedGitDir = ""
+		entry.tracker = gitinfo.TranscriptState{}
+		entry.refreshed = false
+		a.gitCache[id] = entry
+	}
 	a.gitMu.Unlock()
 }
 
@@ -1190,6 +1417,36 @@ func (a *App) OpenInEditor(winPath string, line, col int) error {
 		}
 		return &openPathError{
 			msg:   fmt.Sprintf("无法用 VS Code 打开：%s", winPath),
+			cause: err,
+		}
+	}
+	return nil
+}
+
+// OpenExternalURL validates that rawURL is an http or https URL with a non-empty host
+// and opens it in the user's default browser via Win32 ShellExecuteW (zero PowerShell).
+func (a *App) OpenExternalURL(rawURL string) error {
+	a.wait()
+	cleaned := strings.TrimSpace(rawURL)
+	if cleaned == "" {
+		return errors.New("空的链接地址")
+	}
+	for i := 0; i < len(cleaned); i++ {
+		if cleaned[i] < 0x20 || cleaned[i] == 0x7f {
+			return errors.New("链接包含非法控制字符")
+		}
+	}
+	u, err := url.Parse(cleaned)
+	if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+		return fmt.Errorf("不支持的外部链接：%s", cleaned)
+	}
+	open := a.openURLFn
+	if open == nil {
+		open = openURL
+	}
+	if err := open(cleaned); err != nil {
+		return &openPathError{
+			msg:   fmt.Sprintf("无法在浏览器打开：%s", cleaned),
 			cause: err,
 		}
 	}

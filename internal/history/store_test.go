@@ -142,3 +142,40 @@ func TestMultiInstanceDeletePreservesOtherInstanceRecords(t *testing.T) {
 		t.Fatal("b should be preserved after s1.Delete(a)")
 	}
 }
+
+func TestPersistNameSourceAndLegacyDefaults(t *testing.T) {
+	s, p := open(t)
+	if err := s.Upsert(Record{
+		Key:            "c-auto",
+		ConvID:         "c-auto",
+		Name:           "自动标题",
+		NameSource:     "auto",
+		AutoTitleCount: 2,
+		Dir:            `D:\project\superTer`,
+		ClosedAt:       tm(10),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := s2.Get("c-auto")
+	if !ok || rec.NameSource != "auto" || rec.AutoTitleCount != 2 {
+		t.Fatalf("loaded = %+v ok=%v", rec, ok)
+	}
+
+	legacyPath := filepath.Join(t.TempDir(), "legacy-history.json")
+	legacyJSON := `[{"key":"c-old","convId":"c-old","name":"superTer","color":"#fff","dir":"D:\\project\\superTer","paneId":"p1","createdAt":"2026-12-01T08:00:00Z","closedAt":"2026-12-01T09:00:00Z"}]`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sLegacy, err := Open(legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRec, ok := sLegacy.Get("c-old")
+	if !ok || oldRec.Name != "superTer" || oldRec.NameSource != "" || oldRec.AutoTitleCount != 0 {
+		t.Fatalf("legacy = %+v ok=%v", oldRec, ok)
+	}
+}

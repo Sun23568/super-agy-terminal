@@ -16,14 +16,16 @@ import (
 var ErrCorrupt = errors.New("history file corrupt")
 
 type Record struct {
-	Key       string    `json:"key"`
-	ConvID    string    `json:"convId"`
-	Name      string    `json:"name"`
-	Color     string    `json:"color"`
-	Dir       string    `json:"dir"`
-	PaneID    string    `json:"paneId"` // pane that last ran it; used to find leftover agy processes
-	CreatedAt time.Time `json:"createdAt"`
-	ClosedAt  time.Time `json:"closedAt"`
+	Key            string    `json:"key"`
+	ConvID         string    `json:"convId"`
+	Name           string    `json:"name"`
+	NameSource     string    `json:"nameSource,omitempty"`
+	AutoTitleCount int       `json:"autoTitleCount,omitempty"`
+	Color          string    `json:"color"`
+	Dir            string    `json:"dir"`
+	PaneID         string    `json:"paneId"` // pane that last ran it; used to find leftover agy processes
+	CreatedAt      time.Time `json:"createdAt"`
+	ClosedAt       time.Time `json:"closedAt"`
 }
 
 type Store struct {

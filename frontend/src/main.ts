@@ -1,5 +1,16 @@
 import './style.css'
-import { api, onEvent, type HistoryRecord, type Mode, type PaneGitPayload, type PaneInfo } from './api'
+import {
+  api,
+  onEvent,
+  type HistoryRecord,
+  type Mode,
+  type PaneAgyStatePayload,
+  type PaneGitPayload,
+  type PaneInfo,
+  type PaneRenamedPayload,
+  type PaneRestartedPayload,
+} from './api'
+import { clearPaneInput } from './clear-input'
 import { handleWorktreeMenuKey, shouldRefreshGitOnStatusTransition, worktreeLabel } from './git-branch'
 import { bindKeys, isModalAllowedAction, type Action } from './keys'
 import { leaves, movePane, neighbor, removePane, setRatio, splitPane, type Node, type Path, type Side } from './layout'
@@ -9,6 +20,7 @@ import { DirPicker } from './dir-picker'
 import { SnippetPalette } from './snippet-palette'
 import { Composer } from './composer'
 import { FileOpenSettings } from './file-open-settings'
+import { UsageModal } from './usage-modal'
 import { formatDropped } from './drop-paths'
 import { pasteClipboardToPane } from './clipboard-paste'
 import { FONT_DEFAULT } from './font'
@@ -73,6 +85,16 @@ const fileOpenSettings = new FileOpenSettings(
   },
 )
 document.body.append(fileOpenSettings.el)
+const usageModal = new UsageModal(
+  () => {
+    main.inert = true
+  },
+  () => {
+    main.inert = false
+    focusPane(focused)
+  },
+)
+document.body.append(usageModal.el)
 
 // ---------- rendering ----------
 
@@ -222,6 +244,9 @@ function addView(info: PaneInfo, dir: 'row' | 'col') {
     },
     onContextMenu: showMenu,
     onBranchClick: (id, anchor) => void showWorktreeMenu(id, anchor),
+    onDirClick: (id) => openChangeDirPicker(id, false),
+    onResumeClick: (id) => void resumePane(id, false),
+    onUsageClick: () => openUsageModal(),
     onToast: (msg) => toast(msg),
   })
   setupDrag(v)
@@ -340,7 +365,7 @@ function clearDrop() {
 // ---------- file drop ----------
 
 function anyModalOpen(): boolean {
-  return dirPicker.open || snippetPalette.open || composer.open || fileOpenSettings.open
+  return dirPicker.open || snippetPalette.open || composer.open || fileOpenSettings.open || usageModal.open
 }
 
 function isFileDrag(e: DragEvent): boolean {
@@ -510,14 +535,20 @@ function showMenu(id: string, x: number, y: number) {
   item('新建干净 cmd', 'Ctrl+Shift+N', () => newPane('row', 'plain'))
   item('选择目录新建', 'Ctrl+Shift+O', () => {
     if (history.open) history.hide()
-    dirPicker.show('recent')
+    dirPicker.show('recent', { purpose: 'new' })
   })
+  item('更改工作目录', 'Ctrl+Shift+G', () => openChangeDirPicker(id, false))
   item('改名', '双击名字', () => v.startRename())
+  item('清空输入框', 'Ctrl+Shift+Backspace', () => void clearPane(id))
+  if (v.info.mode === 'agy') {
+    item('重新进入对话', 'Ctrl+Shift+R', () => void resumePane(id, !v.agyExited))
+  }
   item('指令面板', 'Ctrl+Shift+P', () => openPalette())
   item('多行输入', 'Ctrl+Shift+I', () => openComposer())
   item(zoomed === id ? '还原' : '放大', 'Ctrl+Shift+Enter', () => toggleZoom())
   item('恢复默认字号', 'Ctrl+Shift+0', () => v.setFontSize(FONT_DEFAULT))
   item('打开方式设置', 'Ctrl+Shift+,', () => openFileOpenSettings())
+  item('查看用量 (/usage)', 'Ctrl+Shift+U', () => openUsageModal())
   const sw = document.createElement('div')
   sw.className = 'swatches'
   for (const c of palette) {
@@ -626,20 +657,98 @@ function openFileOpenSettings() {
   fileOpenSettings.show()
 }
 
+function openUsageModal() {
+  if (history.open) history.hide()
+  usageModal.toggle()
+}
+
+function openChangeDirPicker(id: string | null, toggle: boolean) {
+  if (!id || !views.has(id)) {
+    toast('没有打开的格子')
+    return
+  }
+  if (history.open) history.hide()
+  const opts = {
+    purpose: 'change' as const,
+    onPick: (dir: string) => void changePaneDir(id, dir),
+  }
+  if (toggle) dirPicker.toggle(opts)
+  else dirPicker.show('recent', opts)
+}
+
+async function changePaneDir(id: string, dir: string) {
+  const v = views.get(id)
+  if (!v) {
+    toast('格子已关闭')
+    return
+  }
+  try {
+    const { cols, rows } = v.size()
+    const res = await api.changePaneDir(id, dir, cols, rows)
+    if (!res.changed) {
+      toast('当前已在该目录', 'info')
+      return
+    }
+    if (focused === id) views.get(id)?.focus()
+  } catch (err) {
+    toast(`更改工作目录失败：${errorText(err)}`)
+  }
+}
+
+async function resumePane(id: string | null, force: boolean) {
+  if (!id || !views.has(id)) {
+    toast('没有打开的格子')
+    return
+  }
+  const v = views.get(id)!
+  if (v.info.mode !== 'agy') {
+    toast('当前为普通 cmd 格子，无需重进对话', 'info')
+    return
+  }
+  v.setResuming(true)
+  try {
+    const { cols, rows } = v.size()
+    const res = await api.resumePane(id, cols, rows, force)
+    if (res.alreadyRunning) {
+      toast('当前对话仍在运行中', 'info')
+      return
+    }
+    if (focused === id) views.get(id)?.focus()
+  } catch (err) {
+    toast(`重进对话失败：${errorText(err)}`)
+  } finally {
+    views.get(id)?.setResuming(false)
+  }
+}
+
+async function clearPane(id: string | null) {
+  if (!id || !views.has(id)) return
+  try {
+    await clearPaneInput(views, (paneId, data) => api.writePane(paneId, data), id)
+  } catch (err) {
+    toast(`清空输入失败：${errorText(err)}`)
+  }
+}
+
 function onAction(a: Action) {
   hideWtMenu()
   if (dirPicker.open && !isModalAllowedAction(a)) return
-  // Palette, composer, and settings only react to their own toggle key.
+  // Palette, composer, and settings only react to their own shortcuts.
   if (snippetPalette.open) {
     if (a === 'palette') snippetPalette.hide()
     return
   }
   if (composer.open) {
     if (a === 'composer') composer.hide()
+    else if (a === 'clearInput') composer.clear()
     return
   }
   if (fileOpenSettings.open) {
     if (a === 'openSettings') fileOpenSettings.hide()
+    return
+  }
+  if (usageModal.open) {
+    if (a === 'usage') usageModal.hide()
     return
   }
   switch (a) {
@@ -648,7 +757,16 @@ function onAction(a: Action) {
     case 'newPlain': return newPane('row', 'plain')
     case 'openDir':
       if (history.open) history.hide()
-      dirPicker.toggle()
+      dirPicker.toggle({ purpose: 'new' })
+      return
+    case 'changeDir':
+      openChangeDirPicker(focused, true)
+      return
+    case 'clearInput':
+      void clearPane(focused)
+      return
+    case 'resumePane':
+      void resumePane(focused, false)
       return
     case 'close': return closePane(focused)
     case 'zoom': return toggleZoom()
@@ -661,6 +779,7 @@ function onAction(a: Action) {
     case 'palette': return openPalette()
     case 'composer': return openComposer()
     case 'openSettings': return openFileOpenSettings()
+    case 'usage': return openUsageModal()
     case 'fontUp':
     case 'fontDown':
     case 'fontReset': {
@@ -686,7 +805,9 @@ window.addEventListener(
           ? composer.el
           : fileOpenSettings.open
             ? fileOpenSettings.el
-            : null
+            : usageModal.open
+              ? usageModal.el
+              : null
     if (modal) {
       if (e.key === 'Escape') {
         if (e.isComposing) return // let Esc cancel IME composition first
@@ -695,7 +816,8 @@ window.addEventListener(
         if (dirPicker.open) dirPicker.hide()
         else if (snippetPalette.open) snippetPalette.escape()
         else if (composer.open) composer.hide()
-        else fileOpenSettings.hide()
+        else if (fileOpenSettings.open) fileOpenSettings.hide()
+        else usageModal.hide()
         return
       }
       const inPicker = e.target instanceof globalThis.Node && modal.contains(e.target)
@@ -739,6 +861,17 @@ onEvent<{ id: string; data: string }>('pane:data', ({ id, data }) => {
 })
 onEvent<{ id: string }>('pane:exit', ({ id }) => onExit(id))
 onEvent<{ id: string; convId: string }>('pane:conv', ({ id, convId }) => views.get(id)?.update({ convId }))
+onEvent<PaneRestartedPayload>('pane:restarted', ({ pane, reason }) => {
+  const v = views.get(pane.id)
+  if (!v) return
+  v.onRestarted(pane, reason)
+  refreshTitle()
+})
+onEvent<PaneAgyStatePayload>('pane:agy-state', ({ id, state }) => views.get(id)?.setAgyState(state))
+onEvent<PaneRenamedPayload>('pane:renamed', ({ id, name }) => {
+  views.get(id)?.applyRenamed(name)
+  if (history.open) void history.refresh()
+})
 onEvent<PaneGitPayload>('pane:git', (payload) => views.get(payload.id)?.setBranch(payload))
 onEvent<{ id: string; message: string }>('pane:alert', ({ id, message }) => {
   const v = id ? views.get(id) : undefined

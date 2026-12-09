@@ -1,5 +1,6 @@
 export type Cell = { row: number; col: number }
 export type Candidate = { path: string; line: number; col: number; start: Cell; end: Cell }
+export type WebUrlCandidate = { url: string; start: Cell; end: Cell }
 
 const WIDE_CHAR_RE =
   /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]/
@@ -15,6 +16,10 @@ const COLON_LINE_RE = /:(\d+)(?::(\d+))?$/
 const NON_FILE_SCHEME_RE = /^(?!file:\/\/)[a-z][a-z0-9+.-]*:\/\//i
 const NAME_EXT_EXT_RE = /^[A-Za-z0-9]{1,8}$/
 const DIGITS_OR_DOTS_RE = /^[\d.]+$/
+const WEB_URL_START_RE = /https?:\/\//gi
+const WEB_URL_STOP_RE = /[\s<>"'`、，。；：！？「」【】（）\u2500-\u257F]/
+const WEB_URL_ALWAYS_TRIM_TAIL = new Set(['.', ',', ';', ':', '!', '?', "'", '"', '`'])
+const BOX_BORDER_RE = /[\u2500-\u257F]/
 
 type Span = { start: number; end: number }
 
@@ -304,6 +309,173 @@ export function findCandidates(lines: string[], row: number, cols: number): Cand
 
   collectQuotedCandidates(lines[row], row, colMaps, push)
   collectDriveAndMntSpans(lines[row], row, colMaps, push)
+
+  return out
+}
+
+/** Validates raw text as an http:// or https:// URL with a non-empty host. */
+export function parseValidWebUrl(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!/^https?:\/\//i.test(trimmed)) return null
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return null
+  }
+  try {
+    const u = new URL(trimmed)
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || !u.hostname) return null
+    return trimmed
+  } catch {
+    return null
+  }
+}
+
+function countChar(s: string, ch: string): number {
+  let n = 0
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === ch) n++
+  }
+  return n
+}
+
+function trimWebUrlLength(raw: string): number {
+  let end = raw.length
+  while (end > 0) {
+    const ch = raw[end - 1]
+    if (WEB_URL_ALWAYS_TRIM_TAIL.has(ch)) {
+      end--
+      continue
+    }
+    const slice = raw.slice(0, end)
+    if (ch === ')' && countChar(slice, ')') > countChar(slice, '(')) {
+      end--
+      continue
+    }
+    if (ch === ']' && countChar(slice, ']') > countChar(slice, '[')) {
+      end--
+      continue
+    }
+    if (ch === '}' && countChar(slice, '}') > countChar(slice, '{')) {
+      end--
+      continue
+    }
+    break
+  }
+  return end
+}
+
+type WebWrapMode = 'none' | 'hard' | 'box'
+
+function webWrapMode(line: string, rawEnd: number, colMap: number[], cols: number): WebWrapMode {
+  if (cols > 0 && rawEnd === line.length && colMap[rawEnd] >= cols - 1) {
+    return 'hard'
+  }
+  const rest = line.slice(rawEnd)
+  if (TRAILING_BORDER_OR_WS_RE.test(rest) && BOX_BORDER_RE.test(rest)) {
+    const borderIdx = rest.search(BOX_BORDER_RE)
+    if (borderIdx >= 0 && borderIdx <= 2) {
+      return 'box'
+    }
+  }
+  return 'none'
+}
+
+function nextWebContinuation(line: string, mode: WebWrapMode): Span | null {
+  let start = 0
+  if (mode === 'hard') {
+    if (line.length === 0 || WEB_URL_STOP_RE.test(line[0])) return null
+  } else if (mode === 'box') {
+    let i = 0
+    while (i < line.length && /\s/.test(line[i])) i++
+    if (i >= line.length || !BOX_BORDER_RE.test(line[i])) return null
+    while (i < line.length && BORDER_OR_WS_CHAR_RE.test(line[i])) i++
+    if (i >= line.length || WEB_URL_STOP_RE.test(line[i])) return null
+    start = i
+  } else {
+    return null
+  }
+  if (/^https?:\/\//i.test(line.slice(start))) return null
+  let end = start
+  while (end < line.length && !WEB_URL_STOP_RE.test(line[end])) end++
+  return end > start ? { start, end } : null
+}
+
+/** Finds plain-text http:// and https:// URLs in `lines` whose cell range covers `row`. */
+export function findWebUrls(lines: string[], row: number, cols: number): WebUrlCandidate[] {
+  if (row < 0 || row >= lines.length) return []
+
+  const colMaps = lines.map(buildColMap)
+  const out: WebUrlCandidate[] = []
+  const seen = new Set<string>()
+  const firstStartRow = Math.max(0, row - 2)
+
+  for (let r = firstStartRow; r <= row; r++) {
+    const line0 = lines[r]
+    WEB_URL_START_RE.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = WEB_URL_START_RE.exec(line0)) !== null) {
+      const start0 = match.index
+      if (start0 > 0 && /[A-Za-z0-9]/.test(line0[start0 - 1])) continue
+
+      let end0 = start0
+      while (end0 < line0.length && !WEB_URL_STOP_RE.test(line0[end0])) end0++
+      WEB_URL_START_RE.lastIndex = end0
+
+      const segs: Array<{ row: number; start: number; end: number; text: string }> = [
+        { row: r, start: start0, end: end0, text: line0.slice(start0, end0) },
+      ]
+
+      let curRow = r
+      let curEnd = end0
+      for (let step = 0; step < 2 && curRow + 1 < lines.length; step++) {
+        const mode = webWrapMode(lines[curRow], curEnd, colMaps[curRow], cols)
+        if (mode === 'none') break
+        const nextSeg = nextWebContinuation(lines[curRow + 1], mode)
+        if (!nextSeg) break
+        curRow++
+        curEnd = nextSeg.end
+        segs.push({
+          row: curRow,
+          start: nextSeg.start,
+          end: nextSeg.end,
+          text: lines[curRow].slice(nextSeg.start, nextSeg.end),
+        })
+      }
+
+      const raw = segs.map((s) => s.text).join('')
+      const trimmedLen = trimWebUrlLength(raw)
+      if (trimmedLen <= 0) continue
+
+      const validUrl = parseValidWebUrl(raw.slice(0, trimmedLen))
+      if (!validUrl) continue
+
+      let rem = trimmedLen
+      let endRow = segs[0].row
+      let endIdx = segs[0].start
+      for (const seg of segs) {
+        if (rem <= seg.text.length) {
+          endRow = seg.row
+          endIdx = seg.start + rem
+          break
+        }
+        rem -= seg.text.length
+        endRow = seg.row
+        endIdx = seg.end
+      }
+      if (endRow < row || segs[0].row > row || endIdx <= 0) continue
+
+      const cand: WebUrlCandidate = {
+        url: validUrl,
+        start: { row: segs[0].row, col: colMaps[segs[0].row][segs[0].start] },
+        end: { row: endRow, col: colMaps[endRow][endIdx] - 1 },
+      }
+      const key = `${cand.url}\0${cand.start.row}\0${cand.start.col}\0${cand.end.row}\0${cand.end.col}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        out.push(cand)
+      }
+    }
+  }
 
   return out
 }

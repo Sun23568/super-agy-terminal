@@ -10,6 +10,11 @@ export type HistoryRecord = {
   closedAt: string
 }
 export type RestoreResult = { pane: PaneInfo; focusExisting: boolean }
+export type ChangeDirResult = { pane: PaneInfo; changed: boolean }
+export type ResumeResult = { pane: PaneInfo; alreadyRunning: boolean }
+export type PaneRestartedPayload = { pane: PaneInfo; reason: 'dir' | 'resume' }
+export type PaneAgyStatePayload = { id: string; state: 'running' | 'exited' }
+export type PaneRenamedPayload = { id: string; name: string }
 export type Mode = 'agy' | 'plain'
 export type Snippet = { title: string; text: string }
 export type FileOpenMode = 'vscode' | 'system'
@@ -18,6 +23,25 @@ export type FileOpenConfig = { defaultMode: FileOpenMode; dirMode: FileOpenMode;
 export type { GitWorktreeItem, GitWorktreeList, PaneGitPayload } from './git-branch'
 import type { GitWorktreeList } from './git-branch'
 export type SavedClipboardImage = { winPath: string; wslPath: string; size: number }
+export type UsageBucket = {
+  id: string
+  name: string
+  description: string
+  window: string
+  remainingFraction: number
+  resetTime: string
+}
+export type UsageGroup = {
+  name: string
+  description: string
+  buckets: UsageBucket[]
+}
+export type UsageReport = {
+  description: string
+  groups: UsageGroup[]
+  rawText: string
+  fetchedAt: string
+}
 
 declare global {
   interface Window {
@@ -31,6 +55,10 @@ const app = () => window.go.main.App
 export const api = {
   createPane: (dir: string, mode: Mode, cols: number, rows: number): Promise<PaneInfo> => app().CreatePane(dir, mode, cols, rows),
   restoreFromHistory: (key: string, cols: number, rows: number): Promise<RestoreResult> => app().RestoreFromHistory(key, cols, rows),
+  changePaneDir: (id: string, dir: string, cols: number, rows: number): Promise<ChangeDirResult> =>
+    app().ChangePaneDir(id, dir, cols, rows),
+  resumePane: (id: string, cols: number, rows: number, force: boolean): Promise<ResumeResult> =>
+    app().ResumePane(id, cols, rows, force),
   writePane: (id: string, data: string): Promise<void> => app().WritePane(id, data),
   resizePane: (id: string, cols: number, rows: number): Promise<void> => app().ResizePane(id, cols, rows),
   closePane: (id: string): Promise<void> => app().ClosePane(id),
@@ -54,8 +82,10 @@ export const api = {
   selectGitWorktree: (id: string, gitDir: string): Promise<void> => app().SelectGitWorktree(id, gitDir),
   resolvePaths: (paneId: string, candidates: string[]): Promise<string[]> => app().ResolvePaths(paneId, candidates),
   openInEditor: (path: string, line: number, col: number): Promise<void> => app().OpenInEditor(path, line, col),
+  openExternalUrl: (url: string): Promise<void> => app().OpenExternalURL(url),
   saveClipboardImage: (mimeType: string, dataBase64: string): Promise<SavedClipboardImage> =>
     app().SaveClipboardImage(mimeType, dataBase64),
+  getUsage: (): Promise<UsageReport> => app().GetUsage(),
 }
 
 export function onEvent<T>(name: string, cb: (payload: T) => void) {

@@ -1,6 +1,13 @@
 import { dirDisplayName, normalizeDirKey } from './history-groups'
 
 export type PickerMode = 'recent' | 'add'
+export type DirPickerPurpose = 'new' | 'change'
+
+export function dirPickerLabels(purpose: DirPickerPurpose): { title: string; submitLabel: string } {
+  return purpose === 'change'
+    ? { title: '更改工作目录', submitLabel: '切换' }
+    : { title: '选择目录', submitLabel: '打开' }
+}
 
 export type DirItem = {
   path: string

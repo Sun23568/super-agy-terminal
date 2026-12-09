@@ -41,3 +41,37 @@ func FindForbidden(procs []Proc, roots []uint32) map[uint32][]Proc {
 	}
 	return out
 }
+
+// HasDescendant reports, for each root PID, whether any process in its tree matches exeName (case-insensitive).
+func HasDescendant(procs []Proc, roots []uint32, exeName string) map[uint32]bool {
+	target := strings.ToLower(strings.TrimSpace(exeName))
+	out := make(map[uint32]bool, len(roots))
+	if target == "" || len(roots) == 0 {
+		return out
+	}
+	parent := make(map[uint32]uint32, len(procs))
+	for _, p := range procs {
+		parent[p.PID] = p.PPID
+	}
+	isRoot := make(map[uint32]bool, len(roots))
+	for _, r := range roots {
+		isRoot[r] = true
+	}
+	for _, p := range procs {
+		if strings.ToLower(p.Exe) != target {
+			continue
+		}
+		seen := map[uint32]bool{}
+		for cur := p.PID; !seen[cur]; cur = parent[cur] {
+			seen[cur] = true
+			if isRoot[cur] {
+				out[cur] = true
+				break
+			}
+			if _, ok := parent[cur]; !ok {
+				break
+			}
+		}
+	}
+	return out
+}

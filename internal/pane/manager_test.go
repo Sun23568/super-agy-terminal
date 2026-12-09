@@ -22,6 +22,7 @@ const cmdExe = `C:\Windows\System32\cmd.exe`
 
 type fakeSession struct {
 	mu      sync.Mutex
+	pid     int
 	written []byte
 	closed  bool
 	readCh  chan []byte
@@ -30,7 +31,7 @@ type fakeSession struct {
 }
 
 func newFakeSession() *fakeSession {
-	return &fakeSession{readCh: make(chan []byte, 8), exitCh: make(chan struct{})}
+	return &fakeSession{pid: 1, readCh: make(chan []byte, 8), exitCh: make(chan struct{})}
 }
 func (s *fakeSession) Read(p []byte) (int, error) {
 	b, ok := <-s.readCh
@@ -46,7 +47,7 @@ func (s *fakeSession) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 func (s *fakeSession) Resize(int, int) error { return nil }
-func (s *fakeSession) PID() int              { return 1 }
+func (s *fakeSession) PID() int              { return s.pid }
 func (s *fakeSession) Wait() (int, error)    { <-s.exitCh; return 0, nil }
 func (s *fakeSession) exit()                 { s.once.Do(func() { close(s.exitCh); close(s.readCh) }) }
 func (s *fakeSession) Close() error {
@@ -59,10 +60,28 @@ func (s *fakeSession) Close() error {
 func (s *fakeSession) Written() string { s.mu.Lock(); defer s.mu.Unlock(); return string(s.written) }
 func (s *fakeSession) Closed() bool    { s.mu.Lock(); defer s.mu.Unlock(); return s.closed }
 
+type restartedEvent struct {
+	info   Info
+	reason string
+}
+
+type agyStateEvent struct {
+	id    string
+	state AgyState
+}
+
+type renamedEvent struct {
+	id   string
+	name string
+}
+
 type fakeEvents struct {
-	mu    sync.Mutex
-	exits []string
-	exitC chan string
+	mu        sync.Mutex
+	exits     []string
+	exitC     chan string
+	restarts  []restartedEvent
+	agyStates []agyStateEvent
+	renames   []renamedEvent
 }
 
 func (e *fakeEvents) Data(string, []byte) {}
@@ -72,6 +91,21 @@ func (e *fakeEvents) Exit(id string) {
 	e.exits = append(e.exits, id)
 	e.mu.Unlock()
 	e.exitC <- id
+}
+func (e *fakeEvents) Restarted(info Info, reason string) {
+	e.mu.Lock()
+	e.restarts = append(e.restarts, restartedEvent{info: info, reason: reason})
+	e.mu.Unlock()
+}
+func (e *fakeEvents) AgyState(id string, state AgyState) {
+	e.mu.Lock()
+	e.agyStates = append(e.agyStates, agyStateEvent{id: id, state: state})
+	e.mu.Unlock()
+}
+func (e *fakeEvents) Renamed(id, name string) {
+	e.mu.Lock()
+	e.renames = append(e.renames, renamedEvent{id: id, name: name})
+	e.mu.Unlock()
 }
 
 type env struct {
@@ -90,6 +124,9 @@ type env struct {
 	killDelay  time.Duration
 	killBlock  chan struct{}
 	startDelay time.Duration
+	startErr   error
+	hasWSLFn   func(pid uint32) (bool, bool)
+	nextPID    int
 }
 
 func newEnv(t *testing.T) *env {
@@ -99,17 +136,23 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	e := &env{t: t, hist: h, ev: &fakeEvents{exitC: make(chan string, 16)}, follows: map[string]func(string){},
-		now: time.Date(2026, 12, 1, 21, 0, 0, 0, time.UTC), jsonl: filepath.Join(dir, "history.jsonl")}
+		now: time.Date(2026, 12, 1, 21, 0, 0, 0, time.UTC), jsonl: filepath.Join(dir, "history.jsonl"), nextPID: 1}
 	os.MkdirAll(filepath.Join(dir, "panes"), 0o755)
 	e.m = New(Deps{
 		Start: func(o pty.Options) (pty.Session, error) {
 			e.mu.Lock()
 			d := e.startDelay
+			sErr := e.startErr
 			e.mu.Unlock()
 			time.Sleep(d)
+			if sErr != nil {
+				return nil, sErr
+			}
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			s := newFakeSession()
+			s.pid = e.nextPID
+			e.nextPID++
 			e.starts = append(e.starts, o)
 			e.sessions = append(e.sessions, s)
 			return s, nil
@@ -117,6 +160,15 @@ func newEnv(t *testing.T) *env {
 		History: h,
 		Events:  e.ev,
 		Now:     func() time.Time { e.mu.Lock(); defer e.mu.Unlock(); return e.now },
+		HasWSL: func(pid uint32) (bool, bool) {
+			e.mu.Lock()
+			fn := e.hasWSLFn
+			e.mu.Unlock()
+			if fn != nil {
+				return fn(pid)
+			}
+			return false, false
+		},
 		KillInWSL: func(p string) error {
 			e.mu.Lock()
 			e.kills = append(e.kills, p)
@@ -568,5 +620,556 @@ func TestInfoModeReflectsCreation(t *testing.T) {
 	e.hist.Upsert(history.Record{Key: "pane:plain", Name: "plain-rec", Dir: `D:\d`})
 	if info, _, err := e.m.Restore("pane:plain", 80, 24); err != nil || info.Mode != "plain" {
 		t.Fatalf("Restore without ConvID got Mode=%q err=%v, want %q", info.Mode, err, "plain")
+	}
+}
+
+func TestCreateInjectsStateFileEnvAndCleanup(t *testing.T) {
+	e := newEnv(t)
+	info := e.create(`D:\project\superTer`, ModeAgy)
+	wantState := filepath.Join(e.m.d.DataDir, "panes", info.ID+".state")
+	if v, ok := envGet(e.lastStart().Env, "SUPERTER_STATE_FILE"); !ok || v != wantState {
+		t.Fatalf("SUPERTER_STATE_FILE = (%q, %v), want %q", v, ok, wantState)
+	}
+	if err := os.WriteFile(wantState, []byte("running\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.m.Close(info.ID)
+	e.waitExit(info.ID)
+	if _, err := os.Stat(wantState); !os.IsNotExist(err) {
+		t.Fatalf("state file not removed on close: %v", err)
+	}
+}
+
+func TestChangeDirCarriesConversationInPlaceAndUpdatesName(t *testing.T) {
+	e := newEnv(t)
+	info := e.create(`D:\project\oldRepo`, ModeAgy)
+	e.conv(info.ID, "conv-123")
+	firstSess := e.sessions[0]
+
+	updated, changed, err := e.m.ChangeDir(info.ID, `D:\project\newRepo`, 100, 30)
+	if err != nil {
+		t.Fatalf("ChangeDir error: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected changed=true")
+	}
+	if updated.ID != info.ID || updated.Color != info.Color || updated.ConvID != "conv-123" || updated.Dir != `D:\project\newRepo` || updated.Name != "newRepo" {
+		t.Fatalf("updated = %+v", updated)
+	}
+	if !firstSess.Closed() {
+		t.Fatal("old session not closed")
+	}
+	if o := e.lastStart(); o.Dir != `D:\project\newRepo` || o.CmdLine != cmdExe+" /k agy -r conv-123" || o.Cols != 100 || o.Rows != 30 {
+		t.Fatalf("restart opts = %+v", o)
+	}
+	// Old session closing must not emit Exit or drop pane.
+	time.Sleep(30 * time.Millisecond)
+	e.ev.mu.Lock()
+	exits := len(e.ev.exits)
+	restarts := append([]restartedEvent(nil), e.ev.restarts...)
+	e.ev.mu.Unlock()
+	if exits != 0 {
+		t.Fatalf("unexpected exits during ChangeDir: %d", exits)
+	}
+	if len(restarts) != 1 || restarts[0].reason != "dir" || restarts[0].info.Dir != `D:\project\newRepo` {
+		t.Fatalf("restarts = %+v", restarts)
+	}
+	if rec, ok := e.hist.Get("conv-123"); !ok || rec.Dir != `D:\project\newRepo` || rec.Name != "newRepo" {
+		t.Fatalf("history not updated: %+v %v", rec, ok)
+	}
+	// Same dir (different case / trailing slash) is a no-op.
+	startsBefore := e.startCount()
+	same, changed2, err := e.m.ChangeDir(info.ID, `d:\project\newRepo\`, 100, 30)
+	if err != nil || changed2 || same.Dir != `D:\project\newRepo` || e.startCount() != startsBefore {
+		t.Fatalf("same dir should be no-op: same=%+v changed=%v err=%v starts=%d", same, changed2, err, e.startCount())
+	}
+}
+
+func TestChangeDirPreservesCustomNameAndHandlesPlainAndNoConv(t *testing.T) {
+	e := newEnv(t)
+	a := e.create(`D:\project\alpha`, ModeAgy)
+	if err := e.m.Rename(a.ID, "我的自定义名字"); err != nil {
+		t.Fatal(err)
+	}
+	uA, changed, err := e.m.ChangeDir(a.ID, `D:\project\beta`, 80, 24)
+	if err != nil || !changed || uA.Name != "我的自定义名字" || uA.Dir != `D:\project\beta` {
+		t.Fatalf("custom name not preserved: %+v changed=%v err=%v", uA, changed, err)
+	}
+	if o := e.lastStart(); o.CmdLine != cmdExe+" /k agy" || o.Dir != `D:\project\beta` {
+		t.Fatalf("agy without conv cmd = %+v", o)
+	}
+
+	p := e.create(`D:\project\gamma`, ModePlain)
+	uP, changed, err := e.m.ChangeDir(p.ID, `D:\project\delta`, 80, 24)
+	if err != nil || !changed || uP.Name != "delta" || uP.Dir != `D:\project\delta` || uP.Mode != "plain" {
+		t.Fatalf("plain ChangeDir = %+v changed=%v err=%v", uP, changed, err)
+	}
+	if o := e.lastStart(); o.CmdLine != cmdExe || o.Dir != `D:\project\delta` {
+		t.Fatalf("plain cmd = %+v", o)
+	}
+}
+
+func TestAgyLivenessDualSignalAndResume(t *testing.T) {
+	e := newEnv(t)
+	info := e.create(`D:\project\app`, ModeAgy)
+	plain := e.create(`D:\project\app`, ModePlain)
+	e.conv(info.ID, "c-live")
+	pid := uint32(e.sessions[0].PID())
+	stateFile := filepath.Join(e.m.d.DataDir, "panes", info.ID+".state")
+
+	// Mark running via shim + wsl.exe present.
+	os.WriteFile(stateFile, []byte("running\r\n"), 0o644)
+	e.m.UpdateAgyLiveness(map[uint32]bool{pid: true}, true)
+
+	// Ctrl+Shift+R (force=false) while wsl.exe is still alive returns ErrAgyRunning.
+	e.mu.Lock()
+	e.hasWSLFn = func(p uint32) (bool, bool) { return p == pid, true }
+	e.mu.Unlock()
+	if _, err := e.m.Resume(info.ID, 80, 24, false); !errors.Is(err, ErrAgyRunning) {
+		t.Fatalf("Resume while running got %v, want ErrAgyRunning", err)
+	}
+	if _, err := e.m.Resume(plain.ID, 80, 24, true); !errors.Is(err, ErrNotAgyPane) {
+		t.Fatalf("Resume on plain got %v, want ErrNotAgyPane", err)
+	}
+
+	// Simulate Ctrl+C -> Terminate batch job (Y/N)? where stateFile stays "running" but wsl.exe disappears!
+	e.mu.Lock()
+	e.hasWSLFn = func(uint32) (bool, bool) { return false, true }
+	e.mu.Unlock()
+	e.m.UpdateAgyLiveness(map[uint32]bool{}, true) // miss 1: debounce
+	e.ev.mu.Lock()
+	statesAfter1 := append([]agyStateEvent(nil), e.ev.agyStates...)
+	e.ev.mu.Unlock()
+	for _, st := range statesAfter1 {
+		if st.state == AgyStateExited {
+			t.Fatalf("should debounce first miss, got %+v", statesAfter1)
+		}
+	}
+	e.m.UpdateAgyLiveness(map[uint32]bool{}, true) // miss 2: exited!
+	e.ev.mu.Lock()
+	statesAfter2 := append([]agyStateEvent(nil), e.ev.agyStates...)
+	e.ev.mu.Unlock()
+	if len(statesAfter2) == 0 || statesAfter2[len(statesAfter2)-1] != (agyStateEvent{id: info.ID, state: AgyStateExited}) {
+		t.Fatalf("expected AgyStateExited after 2 misses, got %+v", statesAfter2)
+	}
+
+	// Resume now succeeds in-place with agy -r c-live!
+	resumed, err := e.m.Resume(info.ID, 90, 28, false)
+	if err != nil {
+		t.Fatalf("Resume error: %v", err)
+	}
+	if resumed.ID != info.ID || resumed.ConvID != "c-live" {
+		t.Fatalf("resumed = %+v", resumed)
+	}
+	if o := e.lastStart(); o.CmdLine != cmdExe+" /k agy -r c-live" || o.Dir != `D:\project\app` {
+		t.Fatalf("resume start opts = %+v", o)
+	}
+	if _, err := os.Stat(stateFile); !os.IsNotExist(err) {
+		t.Fatalf("stale state file should be removed on restart, err=%v", err)
+	}
+}
+
+func TestAgyLivenessShimExitImmediateAndManualRestartClears(t *testing.T) {
+	e := newEnv(t)
+	info := e.create(`D:\project\app`, ModeAgy)
+	pid := uint32(e.sessions[0].PID())
+	stateFile := filepath.Join(e.m.d.DataDir, "panes", info.ID+".state")
+
+	// Normal exit writes "exited" to stateFile -> immediate transition without 2-tick wait.
+	os.WriteFile(stateFile, []byte("exited\r\n"), 0o644)
+	e.m.UpdateAgyLiveness(map[uint32]bool{}, true)
+	e.ev.mu.Lock()
+	last := e.ev.agyStates[len(e.ev.agyStates)-1]
+	e.ev.mu.Unlock()
+	if last != (agyStateEvent{id: info.ID, state: AgyStateExited}) {
+		t.Fatalf("expected immediate exited from shim marker, got %+v", last)
+	}
+
+	// User manually types "agy" in cmd -> wsl.exe returns -> transitions back to running.
+	os.WriteFile(stateFile, []byte("running\r\n"), 0o644)
+	e.m.UpdateAgyLiveness(map[uint32]bool{pid: true}, true)
+	e.ev.mu.Lock()
+	last = e.ev.agyStates[len(e.ev.agyStates)-1]
+	e.ev.mu.Unlock()
+	if last != (agyStateEvent{id: info.ID, state: AgyStateRunning}) {
+		t.Fatalf("expected transition back to running, got %+v", last)
+	}
+}
+
+func TestRestoreResumesExitedOpenPaneInPlace(t *testing.T) {
+	e := newEnv(t)
+	info := e.create(`D:\project\app`, ModeAgy)
+	e.conv(info.ID, "c-exited")
+	stateFile := filepath.Join(e.m.d.DataDir, "panes", info.ID+".state")
+	os.WriteFile(stateFile, []byte("exited\r\n"), 0o644)
+	e.mu.Lock()
+	e.hasWSLFn = func(uint32) (bool, bool) { return false, true }
+	e.mu.Unlock()
+
+	startsBefore := e.startCount()
+	got, focus, err := e.m.Restore("c-exited", 100, 30)
+	if err != nil {
+		t.Fatalf("Restore error: %v", err)
+	}
+	if !focus || got.ID != info.ID {
+		t.Fatalf("expected focus existing pane %s, got focus=%v info=%+v", info.ID, focus, got)
+	}
+	if e.startCount() != startsBefore+1 {
+		t.Fatalf("expected in-place restart of exited pane, starts=%d want %d", e.startCount(), startsBefore+1)
+	}
+	if o := e.lastStart(); o.CmdLine != cmdExe+" /k agy -r c-exited" {
+		t.Fatalf("unexpected restart cmd: %+v", o)
+	}
+}
+
+func TestRestartFailureFinishesPaneCleanly(t *testing.T) {
+	e := newEnv(t)
+	info := e.create(`D:\project\a`, ModeAgy)
+	e.conv(info.ID, "c-fail")
+	e.mu.Lock()
+	e.startErr = errors.New("boom")
+	e.mu.Unlock()
+
+	if _, _, err := e.m.ChangeDir(info.ID, `D:\project\b`, 80, 24); err == nil {
+		t.Fatal("expected error from ChangeDir when Start fails")
+	}
+	e.waitExit(info.ID)
+	if e.m.Has(info.ID) {
+		t.Fatal("zombie pane still registered after failed restart")
+	}
+}
+
+func TestAutoRenameGuards(t *testing.T) {
+	e := newEnv(t)
+	a := e.create(`D:\project\superTer`, ModeAgy)
+	plain := e.create(`D:\project\superTer`, ModePlain)
+	_ = plain
+	e.conv(a.ID, "conv-1")
+
+	cands := e.m.AutoTitleCandidates()
+	if len(cands) != 1 || cands[0].PaneID != a.ID || cands[0].ConvID != "conv-1" || cands[0].AutoTitleCount != 0 || cands[0].NameSource != NameSourceDefault {
+		t.Fatalf("candidates = %+v", cands)
+	}
+
+	if !e.m.AutoRename(a.ID, "conv-1", "标题一", 1) {
+		t.Fatal("expected AutoRename turn 1 to succeed")
+	}
+	e.ev.mu.Lock()
+	renames := append([]renamedEvent(nil), e.ev.renames...)
+	e.ev.mu.Unlock()
+	if len(renames) != 1 || renames[0] != (renamedEvent{id: a.ID, name: "标题一"}) {
+		t.Fatalf("renames = %+v", renames)
+	}
+	if rec, ok := e.hist.Get("conv-1"); !ok || rec.Name != "标题一" || rec.NameSource != string(NameSourceAuto) || rec.AutoTitleCount != 1 {
+		t.Fatalf("history after turn 1 = %+v ok=%v", rec, ok)
+	}
+
+	// Reject stale turnCount, wrong convID, turnCount > 3, blank title.
+	if e.m.AutoRename(a.ID, "conv-1", "重复轮次", 1) {
+		t.Fatal("expected stale turnCount 1 to be rejected")
+	}
+	if e.m.AutoRename(a.ID, "conv-other", "错对话", 2) {
+		t.Fatal("expected mismatched convID to be rejected")
+	}
+	if e.m.AutoRename(a.ID, "conv-1", "超限", 4) {
+		t.Fatal("expected turnCount 4 to be rejected")
+	}
+	if e.m.AutoRename(a.ID, "conv-1", "   ", 2) {
+		t.Fatal("expected blank title to be rejected")
+	}
+
+	if !e.m.AutoRename(a.ID, "conv-1", "标题三", 3) {
+		t.Fatal("expected AutoRename turn 3 to succeed")
+	}
+	if got := e.m.AutoTitleCandidates(); len(got) != 0 {
+		t.Fatalf("expected no candidates after turn 3, got %+v", got)
+	}
+
+	// Manual rename locks the pane and blocks AutoRename.
+	b := e.create(`D:\project\superTer`, ModeAgy)
+	e.conv(b.ID, "conv-2")
+	if err := e.m.Rename(b.ID, "我的任务"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.m.AutoTitleCandidates(); len(got) != 0 {
+		t.Fatalf("manual pane should not be candidate: %+v", got)
+	}
+	if e.m.AutoRename(b.ID, "conv-2", "自动覆盖", 1) {
+		t.Fatal("AutoRename must not overwrite manual name")
+	}
+	if rec, ok := e.hist.Get("conv-2"); !ok || rec.Name != "我的任务" || rec.NameSource != string(NameSourceManual) {
+		t.Fatalf("manual history record = %+v ok=%v", rec, ok)
+	}
+}
+
+func TestChangeDirPreservesAutoTitle(t *testing.T) {
+	e := newEnv(t)
+	a := e.create(`D:\project\alpha`, ModeAgy)
+	e.conv(a.ID, "conv-auto")
+	if !e.m.AutoRename(a.ID, "conv-auto", "自动总结标题", 2) {
+		t.Fatal("AutoRename failed")
+	}
+	updated, changed, err := e.m.ChangeDir(a.ID, `D:\project\beta`, 80, 24)
+	if err != nil || !changed || updated.Name != "自动总结标题" || updated.Dir != `D:\project\beta` {
+		t.Fatalf("ChangeDir on auto-titled pane = (%+v, %v, %v)", updated, changed, err)
+	}
+	if rec, ok := e.hist.Get("conv-auto"); !ok || rec.Name != "自动总结标题" || rec.NameSource != string(NameSourceAuto) || rec.AutoTitleCount != 2 {
+		t.Fatalf("history after ChangeDir = %+v ok=%v", rec, ok)
+	}
+
+	def := e.create(`D:\project\gamma`, ModeAgy)
+	updatedDef, changedDef, err := e.m.ChangeDir(def.ID, `D:\project\delta`, 80, 24)
+	if err != nil || !changedDef || updatedDef.Name != "delta" {
+		t.Fatalf("ChangeDir on default pane = (%+v, %v, %v)", updatedDef, changedDef, err)
+	}
+}
+
+func TestRestoreNamingCompatibility(t *testing.T) {
+	e := newEnv(t)
+	records := []history.Record{
+		{Key: "c-auto2", ConvID: "c-auto2", Name: "进行中标题", NameSource: string(NameSourceAuto), AutoTitleCount: 2, Dir: `D:\project\proj`},
+		{Key: "c-auto3", ConvID: "c-auto3", Name: "已完成标题", NameSource: string(NameSourceAuto), AutoTitleCount: 3, Dir: `D:\project\proj`},
+		{Key: "c-legacy-def", ConvID: "c-legacy-def", Name: "proj-2", Dir: `D:\project\proj`},
+		{Key: "c-legacy-man", ConvID: "c-legacy-man", Name: "支付排查", Dir: `D:\project\proj`},
+	}
+	for _, r := range records {
+		if err := e.hist.Upsert(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pAuto2, _, err := e.m.Restore("c-auto2", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.m.Restore("c-auto3", 80, 24); err != nil {
+		t.Fatal(err)
+	}
+	pLegDef, _, err := e.m.Restore("c-legacy-def", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pLegMan, _, err := e.m.Restore("c-legacy-man", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cands := e.m.AutoTitleCandidates()
+	byID := map[string]AutoTitleCandidate{}
+	for _, c := range cands {
+		byID[c.PaneID] = c
+	}
+	if len(byID) != 2 {
+		t.Fatalf("expected 2 candidates (c-auto2 & c-legacy-def), got %+v", cands)
+	}
+	if c := byID[pAuto2.ID]; c.AutoTitleCount != 2 || c.NameSource != NameSourceAuto {
+		t.Fatalf("pAuto2 candidate = %+v", c)
+	}
+	if c := byID[pLegDef.ID]; c.AutoTitleCount != 0 || c.NameSource != NameSourceDefault {
+		t.Fatalf("pLegDef candidate = %+v", c)
+	}
+	if e.m.AutoRename(pLegMan.ID, "c-legacy-man", "不应覆盖", 1) {
+		t.Fatal("legacy manual record must not be overwritten by AutoRename")
+	}
+}
+
+func TestOnConvAdoptsExistingHistoryRecord(t *testing.T) {
+	e := newEnv(t)
+	if err := e.hist.Upsert(history.Record{
+		Key:    "c-manual",
+		ConvID: "c-manual",
+		Name:   "手动老对话",
+		Dir:    `D:\project\repo`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.hist.Upsert(history.Record{
+		Key:            "c-auto",
+		ConvID:         "c-auto",
+		Name:           "自动老标题",
+		NameSource:     string(NameSourceAuto),
+		AutoTitleCount: 2,
+		Dir:            `D:\project\repo`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fresh unnamed pane resumes legacy manual conversation via terminal -> adopts & locks manual name.
+	p1 := e.create(`D:\project\repo`, ModeAgy)
+	e.conv(p1.ID, "c-manual")
+	if rec, ok := e.hist.Get("c-manual"); !ok || rec.Name != "手动老对话" || rec.NameSource != string(NameSourceManual) {
+		t.Fatalf("c-manual history overwritten: %+v ok=%v", rec, ok)
+	}
+	if e.m.AutoRename(p1.ID, "c-manual", "不应覆盖", 1) {
+		t.Fatal("c-manual must remain locked as manual")
+	}
+
+	// 2. Fresh unnamed pane resumes auto-titled conversation -> adopts auto title & count=2.
+	p2 := e.create(`D:\project\repo`, ModeAgy)
+	e.conv(p2.ID, "c-auto")
+	cands := e.m.AutoTitleCandidates()
+	if len(cands) != 1 || cands[0].PaneID != p2.ID || cands[0].AutoTitleCount != 2 || cands[0].NameSource != NameSourceAuto {
+		t.Fatalf("candidates after adopting c-auto = %+v", cands)
+	}
+	// Switching p2 from c-auto to brand new c-new (/new) archives c-auto and resets p2 to default dir name.
+	e.conv(p2.ID, "c-new")
+	if rec, ok := e.hist.Get("c-auto"); !ok || rec.Name != "自动老标题" || rec.NameSource != string(NameSourceAuto) || rec.AutoTitleCount != 2 {
+		t.Fatalf("archived c-auto corrupted: %+v ok=%v", rec, ok)
+	}
+	cands = e.m.AutoTitleCandidates()
+	if len(cands) != 1 || cands[0].PaneID != p2.ID || cands[0].ConvID != "c-new" || cands[0].AutoTitleCount != 0 || cands[0].NameSource != NameSourceDefault {
+		t.Fatalf("candidates after /new = %+v", cands)
+	}
+	if rec, ok := e.hist.Get("c-new"); !ok || rec.Name == "自动老标题" || rec.NameSource != string(NameSourceDefault) || rec.AutoTitleCount != 0 {
+		t.Fatalf("c-new should reset to default name: %+v ok=%v", rec, ok)
+	}
+
+	// 3. Fresh pane manually named BEFORE binding c-auto keeps manual name; binding c-manual adopts saved manual name.
+	p3 := e.create(`D:\project\repo`, ModeAgy)
+	if err := e.m.Rename(p3.ID, "提前命名"); err != nil {
+		t.Fatal(err)
+	}
+	e.conv(p3.ID, "c-auto")
+	if rec, ok := e.hist.Get("c-auto"); !ok || rec.Name != "提前命名" || rec.NameSource != string(NameSourceManual) {
+		t.Fatalf("pre-named pane binding c-auto = %+v ok=%v", rec, ok)
+	}
+
+	p4 := e.create(`D:\project\repo`, ModeAgy)
+	if err := e.m.Rename(p4.ID, "临时名称"); err != nil {
+		t.Fatal(err)
+	}
+	e.conv(p4.ID, "c-manual")
+	if rec, ok := e.hist.Get("c-manual"); !ok || rec.Name != "手动老对话" || rec.NameSource != string(NameSourceManual) {
+		t.Fatalf("existing manual record must win on terminal resume: %+v ok=%v", rec, ok)
+	}
+
+	e.ev.mu.Lock()
+	renames := append([]renamedEvent(nil), e.ev.renames...)
+	e.ev.mu.Unlock()
+	sawP1, sawP2Auto, sawP2New, sawP4 := false, false, false, false
+	for _, ev := range renames {
+		if ev.id == p1.ID && ev.name == "手动老对话" {
+			sawP1 = true
+		}
+		if ev.id == p2.ID && ev.name == "自动老标题" {
+			sawP2Auto = true
+		}
+		if ev.id == p2.ID && ev.name != "自动老标题" {
+			sawP2New = true
+		}
+		if ev.id == p4.ID && ev.name == "手动老对话" {
+			sawP4 = true
+		}
+	}
+	if !sawP1 || !sawP2Auto || !sawP2New || !sawP4 {
+		t.Fatalf("missing expected Renamed events: sawP1=%v sawP2Auto=%v sawP2New=%v sawP4=%v all=%+v", sawP1, sawP2Auto, sawP2New, sawP4, renames)
+	}
+}
+
+func TestRenameEmitsRenamedAndSerializesWithAutoRename(t *testing.T) {
+	e := newEnv(t)
+	a := e.create(`D:\project\repo`, ModeAgy)
+	e.conv(a.ID, "c-race")
+
+	if !e.m.AutoRename(a.ID, "c-race", "自动标题", 1) {
+		t.Fatal("AutoRename failed")
+	}
+	if err := e.m.Rename(a.ID, "手工标题"); err != nil {
+		t.Fatal(err)
+	}
+	e.ev.mu.Lock()
+	renames := append([]renamedEvent(nil), e.ev.renames...)
+	e.ev.mu.Unlock()
+	if len(renames) < 2 || renames[len(renames)-1] != (renamedEvent{id: a.ID, name: "手工标题"}) {
+		t.Fatalf("Rename must emit authoritative Renamed event last, got %+v", renames)
+	}
+
+	// Stress concurrent AutoRename vs Rename: final persisted history and last Renamed event must match manual name.
+	for i := range 20 {
+		p := e.create(`D:\project\repo`, ModeAgy)
+		cid := "c-stress-" + strconv.Itoa(i)
+		e.conv(p.ID, cid)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			e.m.AutoRename(p.ID, cid, "自动标题", 1)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = e.m.Rename(p.ID, "最终手动名")
+		}()
+		wg.Wait()
+
+		rec, ok := e.hist.Get(cid)
+		if !ok || rec.Name != "最终手动名" || rec.NameSource != string(NameSourceManual) {
+			t.Fatalf("iter %d: manual name lost in history: %+v ok=%v", i, rec, ok)
+		}
+		e.ev.mu.Lock()
+		var lastForPane string
+		for _, ev := range e.ev.renames {
+			if ev.id == p.ID {
+				lastForPane = ev.name
+			}
+		}
+		e.ev.mu.Unlock()
+		if lastForPane != "最终手动名" {
+			t.Fatalf("iter %d: last Renamed event = %q, want %q", i, lastForPane, "最终手动名")
+		}
+	}
+}
+
+func TestAutoRenameRejectedDuringRestartAndChangeDirRespectsConcurrentRename(t *testing.T) {
+	e := newEnv(t)
+	e.mu.Lock()
+	e.killBlock = make(chan struct{})
+	e.mu.Unlock()
+
+	a := e.create(`D:\project\oldRepo`, ModeAgy)
+	e.conv(a.ID, "c-restart")
+
+	type dirRes struct {
+		info    Info
+		changed bool
+		err     error
+	}
+	done := make(chan dirRes, 1)
+	go func() {
+		info, ch, err := e.m.ChangeDir(a.ID, `D:\project\newRepo`, 80, 24)
+		done <- dirRes{info: info, changed: ch, err: err}
+	}()
+
+	// Wait until pane enters restarting state.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		e.m.mu.Lock()
+		restarting := e.m.panes[a.ID].restarting
+		e.m.mu.Unlock()
+		if restarting {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// AutoRename must be rejected while pane is restarting.
+	if e.m.AutoRename(a.ID, "c-restart", "重启中自动标题", 1) {
+		t.Fatal("AutoRename must be rejected while pane is restarting")
+	}
+
+	// User manually renames the pane during the ChangeDir restart window -> ChangeDir must NOT clobber it!
+	if err := e.m.Rename(a.ID, "重启中手动命名"); err != nil {
+		t.Fatal(err)
+	}
+
+	close(e.killBlock)
+	res := <-done
+	if res.err != nil || !res.changed {
+		t.Fatalf("ChangeDir failed: %+v", res)
+	}
+	if res.info.Name != "重启中手动命名" {
+		t.Fatalf("ChangeDir clobbered concurrent manual rename: got %q, want %q", res.info.Name, "重启中手动命名")
+	}
+	if rec, ok := e.hist.Get("c-restart"); !ok || rec.Name != "重启中手动命名" || rec.NameSource != string(NameSourceManual) {
+		t.Fatalf("history after concurrent rename during ChangeDir = %+v ok=%v", rec, ok)
 	}
 }

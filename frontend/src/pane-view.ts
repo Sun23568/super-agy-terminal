@@ -6,12 +6,24 @@ import { formatBranchDisplay, suppressTitlebarDrag } from './git-branch'
 import { actionFor } from './keys'
 import { FONT_DEFAULT, accumulateWheel, clampFont, wheelDeltaPx } from './font'
 import { STATUS_ENABLED, initialStatus, onKey, onOutput, type StatusState } from './status'
-import { createPaneLinks } from './pane-links'
+import { createPaneLinks, isOscLinkSupported } from './pane-links'
+import { applyRemoteRename, finishInlineRename } from './pane-rename'
+import {
+  applyAgyState,
+  dismissExitBanner,
+  exitBannerView,
+  initialExitBannerState,
+  resetExitBanner,
+  type ExitBannerState,
+} from './exit-banner'
 
 export type PaneHooks = {
   onFocus: (id: string) => void
   onContextMenu: (id: string, x: number, y: number) => void
   onBranchClick?: (id: string, anchor: HTMLElement) => void
+  onDirClick?: (id: string) => void
+  onResumeClick?: (id: string) => void
+  onUsageClick?: () => void
   onToast?: (msg: string) => void
 }
 
@@ -25,10 +37,18 @@ export class PaneView {
   private nameEl: HTMLElement
   private branchEl: HTMLElement
   private dirEl: HTMLElement
+  private usageBtn: HTMLButtonElement
   private alertEl: HTMLElement
   private dotEl: HTMLElement
+  private exitBannerEl: HTMLElement
+  private exitBannerTextEl: HTMLElement
+  private exitBannerBtn: HTMLButtonElement
+  private exitBannerCloseBtn: HTMLButtonElement
+  private exitBannerState: ExitBannerState = initialExitBannerState()
+  private resuming = false
   private body: HTMLElement
   private fontBadgeEl: HTMLElement
+  private linkHintEl: HTMLElement
   private opened = false
   private resizeTimer = 0
   private fontBadgeTimer = 0
@@ -37,6 +57,7 @@ export class PaneView {
   private observer!: ResizeObserver
   private links: ReturnType<typeof createPaneLinks>
   private linkProvider: IDisposable
+  private renaming = false
   private disposed = false
   status: StatusState = initialStatus(Date.now())
 
@@ -59,15 +80,48 @@ export class PaneView {
     this.branchEl = document.createElement('span')
     this.branchEl.className = 'branch hidden'
     this.dirEl = document.createElement('span')
-    this.dirEl.className = 'dir'
+    this.dirEl.className = 'dir clickable'
+    this.usageBtn = document.createElement('button')
+    this.usageBtn.type = 'button'
+    this.usageBtn.className = 'usage-btn'
+    this.usageBtn.textContent = '用量'
+    this.usageBtn.title = '查看账号用量 /usage (Ctrl+Shift+U)'
     if (STATUS_ENABLED) this.bar.append(this.dotEl)
-    this.bar.append(this.nameEl, this.alertEl, this.branchEl, this.dirEl)
+    this.bar.append(this.nameEl, this.alertEl, this.branchEl, this.dirEl, this.usageBtn)
+
+    this.exitBannerEl = document.createElement('div')
+    this.exitBannerEl.className = 'exit-banner hidden'
+    this.exitBannerTextEl = document.createElement('span')
+    this.exitBannerTextEl.className = 'exit-banner-text'
+    this.exitBannerBtn = document.createElement('button')
+    this.exitBannerBtn.type = 'button'
+    this.exitBannerBtn.className = 'exit-banner-btn'
+    this.exitBannerBtn.onclick = (e) => {
+      e.stopPropagation()
+      if (this.resuming) return
+      this.hooks.onResumeClick?.(this.id)
+    }
+    this.exitBannerCloseBtn = document.createElement('button')
+    this.exitBannerCloseBtn.type = 'button'
+    this.exitBannerCloseBtn.className = 'exit-banner-close'
+    this.exitBannerCloseBtn.textContent = '×'
+    this.exitBannerCloseBtn.title = '隐藏提示'
+    this.exitBannerCloseBtn.onclick = (e) => {
+      e.stopPropagation()
+      this.exitBannerState = dismissExitBanner(this.exitBannerState)
+      this.renderExitBanner()
+      this.focus()
+    }
+    this.exitBannerEl.append(this.exitBannerTextEl, this.exitBannerBtn, this.exitBannerCloseBtn)
 
     this.body = document.createElement('div')
     this.body.className = 'term'
     this.fontBadgeEl = document.createElement('div')
     this.fontBadgeEl.className = 'font-badge hidden'
-    this.el.append(this.bar, this.body, this.fontBadgeEl)
+    this.linkHintEl = document.createElement('div')
+    this.linkHintEl.className = 'link-hint hidden'
+    this.linkHintEl.textContent = 'Ctrl + 点击打开'
+    this.el.append(this.bar, this.exitBannerEl, this.body, this.fontBadgeEl, this.linkHintEl)
 
     this.term = new Terminal({
       fontFamily: 'Cascadia Mono, Consolas, "Microsoft YaHei Mono", monospace',
@@ -79,8 +133,14 @@ export class PaneView {
       windowsPty: { backend: 'conpty' },
       linkHandler: {
         allowNonHttpProtocols: true,
-        activate: (_e, uri) => {
-          void this.links.activateOscLink(uri)
+        activate: (e, uri) => {
+          void this.links.activateOscLink(uri, e)
+        },
+        hover: (e, uri) => {
+          if (isOscLinkSupported(uri)) this.showLinkHint(e)
+        },
+        leave: () => {
+          this.hideLinkHint()
         },
       },
     })
@@ -91,6 +151,9 @@ export class PaneView {
       isDisposed: () => this.disposed,
       resolvePaths: (paneId, candidates) => api.resolvePaths(paneId, candidates),
       openInEditor: (path, line, col) => api.openInEditor(path, line, col),
+      openExternalUrl: (url) => api.openExternalUrl(url),
+      onHoverLink: (event) => this.showLinkHint(event),
+      onLeaveLink: () => this.hideLinkHint(),
       onToast: (msg) => this.hooks.onToast?.(msg),
     })
     this.linkProvider = this.term.registerLinkProvider({
@@ -141,6 +204,34 @@ export class PaneView {
       e.stopPropagation()
       this.hooks.onBranchClick?.(this.id, this.branchEl)
     })
+    this.dirEl.addEventListener('mousedown', (e) => {
+      e.stopPropagation()
+      suppressTitlebarDrag(this.bar, window)
+      this.hooks.onFocus(this.id)
+    })
+    this.dirEl.addEventListener('dragstart', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+    })
+    this.dirEl.addEventListener('click', (e) => {
+      e.stopPropagation()
+      this.hooks.onDirClick?.(this.id)
+    })
+    this.usageBtn.addEventListener('mousedown', (e) => {
+      e.stopPropagation()
+      suppressTitlebarDrag(this.bar, window)
+      this.hooks.onFocus(this.id)
+    })
+    this.usageBtn.addEventListener('dragstart', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+    })
+    this.usageBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      this.hooks.onUsageClick?.()
+    })
+    this.body.addEventListener('mouseleave', () => this.hideLinkHint())
+    this.exitBannerEl.addEventListener('mousedown', () => this.hooks.onFocus(this.id))
     this.alertEl.addEventListener('click', (e) => {
       e.stopPropagation()
       window.alert(this.alertEl.title)
@@ -212,6 +303,46 @@ export class PaneView {
   update(patch: Partial<PaneInfo>) {
     this.info = { ...this.info, ...patch }
     this.render()
+    this.renderExitBanner()
+  }
+
+  applyRenamed(name: string) {
+    const res = applyRemoteRename({ currentName: this.info.name, editing: this.renaming }, name)
+    this.info = { ...this.info, name: res.state.currentName }
+    if (res.shouldRender) this.render()
+  }
+
+  get mode() {
+    return this.info.mode
+  }
+
+  get agyExited(): boolean {
+    return this.exitBannerState.agyExited
+  }
+
+  setAgyState(state: 'running' | 'exited') {
+    if (this.info.mode !== 'agy') return
+    this.exitBannerState = applyAgyState(this.exitBannerState, state)
+    if (state === 'running') this.resuming = false
+    this.renderExitBanner()
+  }
+
+  setResuming(busy: boolean) {
+    this.resuming = busy
+    this.renderExitBanner()
+  }
+
+  onRestarted(info: PaneInfo, reason: 'dir' | 'resume') {
+    this.info = info
+    this.exitBannerState = resetExitBanner()
+    this.resuming = false
+    this.hideLinkHint()
+    this.links.clear()
+    this.term.reset()
+    if (STATUS_ENABLED) this.setStatus(initialStatus(Date.now()))
+    if (reason === 'dir') this.setBranch('')
+    this.render()
+    this.renderExitBanner()
   }
 
   setBranch(payload: string | PaneGitPayload) {
@@ -261,6 +392,7 @@ export class PaneView {
     this.disposed = true
     clearTimeout(this.resizeTimer)
     clearTimeout(this.fontBadgeTimer)
+    this.hideLinkHint()
     this.links.clear()
     this.linkProvider.dispose()
     this.observer.disconnect()
@@ -269,6 +401,8 @@ export class PaneView {
   }
 
   startRename() {
+    if (this.renaming) return
+    this.renaming = true
     const input = document.createElement('input')
     input.className = 'rename'
     input.value = this.info.name
@@ -280,13 +414,15 @@ export class PaneView {
     const finish = (save: boolean, refocus: boolean) => {
       if (done) return
       done = true
-      const v = input.value.trim()
+      const res = finishInlineRename({ currentName: this.info.name, editing: this.renaming }, input.value, save)
+      this.renaming = res.state.editing
       input.replaceWith(this.nameEl)
       this.bar.draggable = true
-      if (save && v && v !== this.info.name) {
-        api.renamePane(this.id, v)
-        this.update({ name: v })
+      this.info = { ...this.info, name: res.state.currentName }
+      if (res.commitName) {
+        api.renamePane(this.id, res.commitName)
       }
+      if (res.shouldRender) this.render()
       if (refocus) this.focus()
     }
     input.addEventListener('keydown', (e) => {
@@ -298,6 +434,23 @@ export class PaneView {
     input.addEventListener('blur', () => finish(true, false))
   }
 
+  private showLinkHint(event: MouseEvent) {
+    if (this.disposed) return
+    const rect = this.el.getBoundingClientRect()
+    this.linkHintEl.classList.remove('hidden')
+    const w = this.linkHintEl.offsetWidth || 100
+    const h = this.linkHintEl.offsetHeight || 22
+    const left = Math.max(6, Math.min(event.clientX - rect.left + 8, rect.width - w - 6))
+    let top = event.clientY - rect.top - h - 8
+    if (top < 26) top = Math.min(rect.height - h - 6, event.clientY - rect.top + 14)
+    this.linkHintEl.style.left = `${left}px`
+    this.linkHintEl.style.top = `${top}px`
+  }
+
+  private hideLinkHint() {
+    this.linkHintEl.classList.add('hidden')
+  }
+
   private showFontBadge(size: number) {
     this.fontBadgeEl.textContent = `${size}px`
     this.fontBadgeEl.classList.remove('hidden')
@@ -307,11 +460,20 @@ export class PaneView {
     }, 1000)
   }
 
+  private renderExitBanner() {
+    const view = exitBannerView(this.exitBannerState, this.info.convId, this.resuming)
+    this.exitBannerEl.classList.toggle('hidden', !view.visible)
+    this.exitBannerTextEl.textContent = view.message
+    this.exitBannerBtn.textContent = view.buttonLabel
+    this.exitBannerBtn.disabled = view.disabled
+  }
+
   private render() {
     this.bar.style.background = this.info.color
     this.nameEl.textContent = this.info.name
+    this.nameEl.title = this.info.name
     this.dirEl.textContent = this.info.dir
-    this.dirEl.title = this.info.dir
+    this.dirEl.title = `${this.info.dir}\n点击更改工作目录`
   }
 
   private scheduleFit() {

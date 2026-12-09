@@ -1,10 +1,12 @@
 import { describe, expect, test } from 'vitest'
 import {
   clampActiveIndex,
+  dirPickerLabels,
   filterDirItems,
   moveActiveIndex,
   toDirItems,
   type DirItem,
+  type DirPickerPurpose,
   type PickerMode,
 } from './dir-picker-model'
 
@@ -142,5 +144,14 @@ describe('clampActiveIndex', () => {
     expect(clampActiveIndex(0, 3)).toBe(0)
     expect(clampActiveIndex(1, 3)).toBe(1)
     expect(clampActiveIndex(2, 3)).toBe(2)
+  })
+})
+
+describe('dirPickerLabels', () => {
+  test('returns distinct titles and submit button labels for new vs change purpose', () => {
+    const pNew: DirPickerPurpose = 'new'
+    const pChange: DirPickerPurpose = 'change'
+    expect(dirPickerLabels(pNew)).toEqual({ title: '选择目录', submitLabel: '打开' })
+    expect(dirPickerLabels(pChange)).toEqual({ title: '更改工作目录', submitLabel: '切换' })
   })
 })

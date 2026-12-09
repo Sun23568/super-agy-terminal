@@ -21,11 +21,13 @@ export class Composer {
   private box: HTMLElement
   private input: HTMLTextAreaElement
   private attachmentsEl: HTMLElement
+  private clearBtn: HTMLButtonElement
   private saveBtn: HTMLButtonElement
   private sendBtn: HTMLButtonElement
   private drafts = new Map<string, ComposerDraft>()
   private attachments: ComposerAttachment[] = []
   private attSeq = 0
+  private draftSeq = 0
   private pendingPastes = 0
   private sendSeq = 0
   private activeSendPaneId: string | null = null
@@ -68,7 +70,7 @@ export class Composer {
 
     this.input = document.createElement('textarea')
     this.input.className = 'composer-input'
-    this.input.placeholder = '输入多行内容，支持粘贴图片，Ctrl+Enter 发送，Esc 关闭（草稿会保留）'
+    this.input.placeholder = '输入多行内容，支持粘贴图片，Ctrl+Enter 发送，Ctrl+Shift+Backspace 清空，Esc 关闭（草稿会保留）'
     this.input.spellcheck = false
     this.input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey && !e.isComposing) {
@@ -92,7 +94,13 @@ export class Composer {
     bar.className = 'composer-bar'
     const hint = document.createElement('span')
     hint.className = 'snippet-hint'
-    hint.textContent = 'Ctrl+Enter 发送并回车'
+    hint.textContent = 'Ctrl+Enter 发送 · Ctrl+Shift+Backspace 清空'
+    this.clearBtn = document.createElement('button')
+    this.clearBtn.type = 'button'
+    this.clearBtn.className = 'dir-picker-btn'
+    this.clearBtn.textContent = '清空'
+    this.clearBtn.title = '清空全部内容与图片 (Ctrl+Shift+Backspace)'
+    this.clearBtn.onclick = () => this.clear()
     this.saveBtn = document.createElement('button')
     this.saveBtn.type = 'button'
     this.saveBtn.className = 'dir-picker-btn'
@@ -105,7 +113,7 @@ export class Composer {
     this.sendBtn.onclick = () => void this.submit()
     const btns = document.createElement('div')
     btns.className = 'snippet-btns'
-    btns.append(this.saveBtn, this.sendBtn)
+    btns.append(this.clearBtn, this.saveBtn, this.sendBtn)
     bar.append(hint, btns)
 
     this.box.append(this.input, this.attachmentsEl, bar)
@@ -148,6 +156,18 @@ export class Composer {
     this.close()
   }
 
+  /** Clears the open composer's text, attachments, and stored draft for its pane. */
+  clear() {
+    if (!this.open || this.sending) return
+    this.draftSeq++
+    this.revokeAttachments(this.attachments)
+    this.attachments = []
+    this.renderAttachments()
+    this.input.value = ''
+    if (this.paneId) this.drafts.delete(this.paneId)
+    this.input.focus()
+  }
+
   /** Pane exited: drop its draft, revoke preview URLs, and close the box if it targets that pane. */
   paneClosed(paneId: string) {
     if (this.activeSendPaneId === paneId) {
@@ -161,6 +181,7 @@ export class Composer {
       this.drafts.delete(paneId)
     }
     if (this.open && this.paneId === paneId) {
+      this.draftSeq++
       this.revokeAttachments(this.attachments)
       this.attachments = []
       this.renderAttachments()
@@ -253,6 +274,7 @@ export class Composer {
       return
     }
 
+    const seq = this.draftSeq
     this.pendingPastes++
     let saved: { winPath: string; wslPath: string; size: number }
     try {
@@ -265,7 +287,7 @@ export class Composer {
       this.pendingPastes = Math.max(0, this.pendingPastes - 1)
     }
 
-    if (!this.open || this.paneId !== targetId || this.sending) return
+    if (!this.open || this.paneId !== targetId || this.sending || this.draftSeq !== seq) return
     if (this.attachments.length >= MAX_COMPOSER_ATTACHMENTS) {
       this.opts.toast(`单次最多附加 ${MAX_COMPOSER_ATTACHMENTS} 张图片`)
       return
@@ -286,6 +308,7 @@ export class Composer {
   private setSendingState(sending: boolean) {
     this.sending = sending
     this.input.readOnly = sending
+    this.clearBtn.disabled = sending
     this.sendBtn.disabled = sending
     this.renderAttachments()
   }

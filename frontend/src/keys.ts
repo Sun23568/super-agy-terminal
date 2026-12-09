@@ -15,13 +15,17 @@ export type Action =
   | 'palette'
   | 'composer'
   | 'openSettings'
+  | 'usage'
+  | 'clearInput'
+  | 'changeDir'
+  | 'resumePane'
   | 'fontUp'
   | 'fontDown'
   | 'fontReset'
 
 /** Returns true when a global action is allowed to run while a modal dialog is open. */
 export function isModalAllowedAction(a: Action): boolean {
-  return a === 'openDir' || a === 'history'
+  return a === 'openDir' || a === 'changeDir' || a === 'history'
 }
 
 /** Maps a keyboard event to an app action; all app shortcuts use Ctrl+Shift. */
@@ -44,6 +48,10 @@ export function actionFor(e: KeyboardEvent): Action | null {
     case 'KeyP': return 'palette'
     case 'KeyI': return 'composer'
     case 'Comma': return 'openSettings'
+    case 'Backspace': return 'clearInput'
+    case 'KeyG': return 'changeDir'
+    case 'KeyR': return 'resumePane'
+    case 'KeyU': return 'usage'
     case 'Equal':
     case 'NumpadAdd': return 'fontUp'
     case 'Minus':
@@ -64,6 +72,7 @@ export function bindKeys(handler: (a: Action) => void) {
       const t = e.target as HTMLElement | null
       const inInput = !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA') && !t.classList.contains('xterm-helper-textarea')
       if (inInput && (a === 'copy' || a === 'paste' || a === 'close' || a.startsWith('focus'))) return
+      if (inInput && a === 'clearInput' && !t.classList.contains('composer-input')) return
       e.preventDefault()
       e.stopPropagation()
       handler(a)

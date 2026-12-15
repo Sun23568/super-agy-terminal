@@ -7,11 +7,20 @@ import {
   type PaneAgyStatePayload,
   type PaneGitPayload,
   type PaneInfo,
+  type PanePermissionPolicyPayload,
   type PaneRenamedPayload,
   type PaneRestartedPayload,
+  type PermissionPolicy,
 } from './api'
 import { clearPaneInput } from './clear-input'
 import { handleWorktreeMenuKey, shouldRefreshGitOnStatusTransition, worktreeLabel } from './git-branch'
+import {
+  PERMISSION_POLICIES,
+  handlePermissionMenuKey,
+  nextPermissionPolicy,
+  normalizePermissionPolicy,
+  permissionPolicyMeta,
+} from './permission-policy'
 import { bindKeys, isModalAllowedAction, type Action } from './keys'
 import { leaves, movePane, neighbor, removePane, setRatio, splitPane, type Node, type Path, type Side } from './layout'
 import { PaneView } from './pane-view'
@@ -245,6 +254,7 @@ function addView(info: PaneInfo, dir: 'row' | 'col') {
     onContextMenu: showMenu,
     onBranchClick: (id, anchor) => void showWorktreeMenu(id, anchor),
     onDirClick: (id) => openChangeDirPicker(id, false),
+    onPermissionClick: (id, anchor) => showPermissionMenu(id, anchor),
     onResumeClick: (id) => void resumePane(id, false),
     onUsageClick: () => openUsageModal(),
     onToast: (msg) => toast(msg),
@@ -311,6 +321,7 @@ function onExit(id: string) {
   }
   composer.paneClosed(id)
   if (wtMenuPaneId === id) hideWtMenu()
+  if (permMenuPaneId === id) hidePermMenu()
   const next = root ? neighbor(root, id, 'left') ?? neighbor(root, id, 'up') ?? neighbor(root, id, 'right') ?? neighbor(root, id, 'down') : null
   v.dispose()
   views.delete(id)
@@ -430,21 +441,33 @@ document.body.append(wtMenu)
 let wtMenuPaneId: string | null = null
 let wtMenuReq = 0
 
+const permMenu = document.createElement('div')
+permMenu.className = 'menu perm-menu hidden'
+document.body.append(permMenu)
+let permMenuPaneId: string | null = null
+
 function hideWtMenu() {
   wtMenuReq++
   wtMenuPaneId = null
   wtMenu.classList.add('hidden')
 }
 
+function hidePermMenu() {
+  permMenuPaneId = null
+  permMenu.classList.add('hidden')
+}
+
 window.addEventListener('mousedown', (e) => {
   const target = e.target as globalThis.Node
   if (!menu.contains(target)) menu.classList.add('hidden')
   if (!wtMenu.contains(target)) hideWtMenu()
+  if (!permMenu.contains(target)) hidePermMenu()
 })
 window.addEventListener('contextmenu', (e) => e.preventDefault())
 
 async function showWorktreeMenu(id: string, anchor: HTMLElement) {
   menu.classList.add('hidden')
+  hidePermMenu()
   if (wtMenuPaneId === id && !wtMenu.classList.contains('hidden')) {
     hideWtMenu()
     return
@@ -515,8 +538,89 @@ async function showWorktreeMenu(id: string, anchor: HTMLElement) {
   wtMenu.style.top = `${Math.max(4, Math.min(rect.bottom + 2, window.innerHeight - h))}px`
 }
 
+function showPermissionMenu(id: string, anchor: HTMLElement) {
+  menu.classList.add('hidden')
+  hideWtMenu()
+  if (permMenuPaneId === id && !permMenu.classList.contains('hidden')) {
+    hidePermMenu()
+    return
+  }
+  const v = views.get(id)
+  if (!v || v.info.mode !== 'agy') {
+    hidePermMenu()
+    return
+  }
+  const current = normalizePermissionPolicy(v.info.permissionPolicy)
+  permMenu.replaceChildren()
+  for (const item of PERMISSION_POLICIES) {
+    const active = item.value === current
+    const el = document.createElement('div')
+    el.className = active ? 'menu-item perm-item active' : 'menu-item perm-item'
+    el.title = item.description
+    const checkEl = document.createElement('span')
+    checkEl.className = 'wt-check'
+    checkEl.textContent = active ? '✓' : ''
+    const dotEl = document.createElement('span')
+    dotEl.className = `perm-dot ${item.badgeClass}`
+    const bodyEl = document.createElement('div')
+    bodyEl.className = 'perm-item-body'
+    const labelEl = document.createElement('span')
+    labelEl.className = 'perm-item-label'
+    labelEl.textContent = item.label
+    const descEl = document.createElement('span')
+    descEl.className = 'perm-item-desc'
+    descEl.textContent = item.description
+    bodyEl.append(labelEl, descEl)
+    el.append(checkEl, dotEl, bodyEl)
+    el.onclick = () => {
+      hidePermMenu()
+      void setPanePermission(id, item.value)
+      if (focused) views.get(focused)?.focus()
+    }
+    permMenu.append(el)
+  }
+
+  permMenuPaneId = id
+  permMenu.classList.remove('hidden')
+  const rect = anchor.getBoundingClientRect()
+  const w = Math.max(250, permMenu.offsetWidth + 8)
+  const h = Math.max(120, permMenu.offsetHeight + 8)
+  permMenu.style.left = `${Math.max(4, Math.min(rect.right - w, window.innerWidth - w))}px`
+  permMenu.style.top = `${Math.max(4, Math.min(rect.bottom + 2, window.innerHeight - h))}px`
+}
+
+async function setPanePermission(id: string, policy: PermissionPolicy) {
+  const v = views.get(id)
+  if (!v) return
+  try {
+    const { cols, rows } = v.size()
+    const res = await api.setPanePermissionPolicy(id, policy, cols, rows)
+    const meta = permissionPolicyMeta(res.policy)
+    v.setPermissionPolicy(meta.value)
+    if (focused === id) views.get(id)?.focus()
+    const suffix = res.restarted ? '（已原地重进对话）' : ''
+    toast(`格子「${v.info.name}」权限标准已切换为：${meta.label}${suffix}`, 'info')
+  } catch (err) {
+    toast(`切换权限标准失败：${errorText(err)}`)
+  }
+}
+
+async function cycleFocusedPermission() {
+  if (!focused || !views.has(focused)) {
+    toast('没有打开的格子')
+    return
+  }
+  const v = views.get(focused)!
+  if (v.info.mode !== 'agy') {
+    toast('当前为普通 cmd 格子，无需设置权限标准', 'info')
+    return
+  }
+  await setPanePermission(focused, nextPermissionPolicy(v.info.permissionPolicy))
+}
+
 function showMenu(id: string, x: number, y: number) {
   hideWtMenu()
+  hidePermMenu()
   focusPane(id)
   const v = views.get(id)!
   menu.replaceChildren()
@@ -542,6 +646,28 @@ function showMenu(id: string, x: number, y: number) {
   item('清空输入框', 'Ctrl+Shift+Backspace', () => void clearPane(id))
   if (v.info.mode === 'agy') {
     item('重新进入对话', 'Ctrl+Shift+R', () => void resumePane(id, !v.agyExited))
+    const permRow = document.createElement('div')
+    permRow.className = 'menu-perm-section'
+    const permHead = document.createElement('div')
+    permHead.className = 'menu-perm-head'
+    permHead.innerHTML = '<span>权限标准</span><kbd>Ctrl+Shift+M</kbd>'
+    const permPills = document.createElement('div')
+    permPills.className = 'menu-perm-pills'
+    const curPolicy = normalizePermissionPolicy(v.info.permissionPolicy)
+    for (const opt of PERMISSION_POLICIES) {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = opt.value === curPolicy ? `menu-perm-pill ${opt.badgeClass} active` : `menu-perm-pill ${opt.badgeClass}`
+      btn.textContent = opt.shortLabel
+      btn.title = `${opt.label}：${opt.description}`
+      btn.onclick = () => {
+        menu.classList.add('hidden')
+        void setPanePermission(id, opt.value)
+      }
+      permPills.append(btn)
+    }
+    permRow.append(permHead, permPills)
+    menu.append(permRow)
   }
   item('指令面板', 'Ctrl+Shift+P', () => openPalette())
   item('多行输入', 'Ctrl+Shift+I', () => openComposer())
@@ -732,6 +858,7 @@ async function clearPane(id: string | null) {
 
 function onAction(a: Action) {
   hideWtMenu()
+  hidePermMenu()
   if (dirPicker.open && !isModalAllowedAction(a)) return
   // Palette, composer, and settings only react to their own shortcuts.
   if (snippetPalette.open) {
@@ -780,6 +907,9 @@ function onAction(a: Action) {
     case 'composer': return openComposer()
     case 'openSettings': return openFileOpenSettings()
     case 'usage': return openUsageModal()
+    case 'cyclePermission':
+      void cycleFocusedPermission()
+      return
     case 'fontUp':
     case 'fontDown':
     case 'fontReset': {
@@ -847,6 +977,18 @@ window.addEventListener(
       }
       return
     }
+    if (!permMenu.classList.contains('hidden')) {
+      const r = handlePermissionMenuKey(e.key)
+      if (r.block) {
+        e.preventDefault()
+        e.stopPropagation()
+      }
+      if (r.close) {
+        hidePermMenu()
+        if (focused) views.get(focused)?.focus()
+      }
+      return
+    }
     if (e.key === 'Escape' && history.open) history.hide()
   },
   true,
@@ -868,6 +1010,7 @@ onEvent<PaneRestartedPayload>('pane:restarted', ({ pane, reason }) => {
   refreshTitle()
 })
 onEvent<PaneAgyStatePayload>('pane:agy-state', ({ id, state }) => views.get(id)?.setAgyState(state))
+onEvent<PanePermissionPolicyPayload>('pane:permission-policy', ({ id, policy }) => views.get(id)?.setPermissionPolicy(policy))
 onEvent<PaneRenamedPayload>('pane:renamed', ({ id, name }) => {
   views.get(id)?.applyRenamed(name)
   if (history.open) void history.refresh()

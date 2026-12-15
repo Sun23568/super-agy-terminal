@@ -192,6 +192,27 @@ describe('parseOscFileUri', () => {
       line: 9,
       col: 0,
     })
+    expect(
+      parseOscFileUri(
+        'file:///mnt/d/image-ruoshu/%E6%9C%AC%E5%9C%B0%E6%95%B0%E6%8D%AE/shootout/8_qwen21_official_selfie_v.png',
+      ),
+    ).toEqual({
+      path: 'file:///mnt/d/image-ruoshu/%E6%9C%AC%E5%9C%B0%E6%95%B0%E6%8D%AE/shootout/8_qwen21_official_selfie_v.png',
+      line: 0,
+      col: 0,
+    })
+    expect(
+      parseOscFileUri('file:///mnt/d/image-ruoshu/%E6%9C%AC%E5%9C%B0%E6%95%B0%E6%8D%AE/note.md#L10-L20'),
+    ).toEqual({
+      path: 'file:///mnt/d/image-ruoshu/%E6%9C%AC%E5%9C%B0%E6%95%B0%E6%8D%AE/note.md',
+      line: 10,
+      col: 0,
+    })
+    expect(
+      isOscLinkSupported(
+        'file:///mnt/d/image-ruoshu/%E6%9C%AC%E5%9C%B0%E6%95%B0%E6%8D%AE/shootout/8_qwen21_official_selfie_v.png',
+      ),
+    ).toBe(true)
   })
 
   test('preserves drive roots, numeric filenames, and non-line fragments safely', () => {

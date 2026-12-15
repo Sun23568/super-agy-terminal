@@ -21,6 +21,7 @@ describe('isModalAllowedAction', () => {
     'composer',
     'openSettings',
     'usage',
+    'cyclePermission',
     'clearInput',
     'resumePane',
     'focusLeft',
@@ -54,6 +55,7 @@ describe('actionFor new shortcuts', () => {
     ['KeyG', 'changeDir'],
     ['KeyR', 'resumePane'],
     ['KeyU', 'usage'],
+    ['KeyM', 'cyclePermission'],
   ])('Ctrl+Shift+%s maps to %s', (code, action) => {
     expect(actionFor(key(code))).toBe(action)
   })

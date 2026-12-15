@@ -16,6 +16,7 @@ export type Action =
   | 'composer'
   | 'openSettings'
   | 'usage'
+  | 'cyclePermission'
   | 'clearInput'
   | 'changeDir'
   | 'resumePane'
@@ -52,6 +53,7 @@ export function actionFor(e: KeyboardEvent): Action | null {
     case 'KeyG': return 'changeDir'
     case 'KeyR': return 'resumePane'
     case 'KeyU': return 'usage'
+    case 'KeyM': return 'cyclePermission'
     case 'Equal':
     case 'NumpadAdd': return 'fontUp'
     case 'Minus':

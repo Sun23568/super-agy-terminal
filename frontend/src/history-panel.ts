@@ -1,10 +1,11 @@
 import { api, type HistoryRecord } from './api'
 import {
+  getRemainingRecordCount,
+  getVisibleRecordCount,
   groupHistoryByDir,
   isGroupCollapsed,
-  loadCollapsedKeys,
-  saveCollapsedKeys,
-  toggleCollapsedKey,
+  loadMoreRecordCount,
+  toggleGroupKey,
   type HistoryGroup,
 } from './history-groups'
 
@@ -15,8 +16,10 @@ export class HistoryPanel {
   private timer = 0
   private reqSeq = 0
   private lastRecords: HistoryRecord[] = []
-  private collapsed = loadCollapsedKeys()
+  private expanded = new Set<string>()
   private searchCollapsed = new Set<string>()
+  private loadedCounts = new Map<string, number>()
+  private searchLoadedCounts = new Map<string, number>()
   open = false
 
   constructor(private onPick: (rec: HistoryRecord) => void, private onClose: () => void) {
@@ -35,6 +38,8 @@ export class HistoryPanel {
     this.input.placeholder = '按名字搜索…'
     this.input.addEventListener('input', () => {
       this.searchCollapsed.clear()
+      this.searchLoadedCounts.clear()
+      this.list.scrollTop = 0
       clearTimeout(this.timer)
       this.timer = window.setTimeout(() => this.refresh(), 150)
     })
@@ -57,7 +62,11 @@ export class HistoryPanel {
     this.open = true
     this.el.classList.remove('hidden')
     this.input.value = ''
+    this.expanded.clear()
     this.searchCollapsed.clear()
+    this.loadedCounts.clear()
+    this.searchLoadedCounts.clear()
+    this.list.scrollTop = 0
     this.refresh()
     this.input.focus()
   }
@@ -78,6 +87,7 @@ export class HistoryPanel {
   }
 
   private renderList() {
+    const prevScrollTop = this.list.scrollTop
     this.list.replaceChildren()
     const isSearching = this.input.value.trim().length > 0
     if (this.lastRecords.length === 0) {
@@ -91,10 +101,11 @@ export class HistoryPanel {
     for (const g of groups) {
       this.list.append(this.group(g, isSearching))
     }
+    this.list.scrollTop = prevScrollTop
   }
 
   private group(g: HistoryGroup, isSearching: boolean) {
-    const collapsed = isGroupCollapsed(g.key, this.collapsed, isSearching, this.searchCollapsed)
+    const collapsed = isGroupCollapsed(g.key, this.expanded, isSearching, this.searchCollapsed)
     const section = document.createElement('section')
     section.className = collapsed ? 'history-group collapsed' : 'history-group'
 
@@ -104,10 +115,11 @@ export class HistoryPanel {
     head.setAttribute('aria-expanded', String(!collapsed))
     head.onclick = () => {
       if (isSearching) {
-        this.searchCollapsed = toggleCollapsedKey(this.searchCollapsed, g.key)
+        this.searchCollapsed = toggleGroupKey(this.searchCollapsed, g.key)
+        if (this.searchCollapsed.has(g.key)) this.searchLoadedCounts.delete(g.key)
       } else {
-        this.collapsed = toggleCollapsedKey(this.collapsed, g.key)
-        saveCollapsedKeys(this.collapsed)
+        this.expanded = toggleGroupKey(this.expanded, g.key)
+        if (!this.expanded.has(g.key)) this.loadedCounts.delete(g.key)
       }
       this.renderList()
     }
@@ -137,7 +149,21 @@ export class HistoryPanel {
     const items = document.createElement('div')
     items.className = 'history-group-items'
     if (!collapsed) {
-      for (const r of g.records) items.append(this.item(r))
+      const counts = isSearching ? this.searchLoadedCounts : this.loadedCounts
+      const visibleCount = getVisibleRecordCount(g.records.length, counts.get(g.key))
+      for (const r of g.records.slice(0, visibleCount)) items.append(this.item(r))
+      const remaining = getRemainingRecordCount(g.records.length, counts.get(g.key))
+      if (remaining > 0) {
+        const moreBtn = document.createElement('button')
+        moreBtn.type = 'button'
+        moreBtn.className = 'history-more'
+        moreBtn.textContent = `加载更多（剩余 ${remaining} 条）`
+        moreBtn.onclick = () => {
+          counts.set(g.key, loadMoreRecordCount(g.records.length, counts.get(g.key)))
+          this.renderList()
+        }
+        items.append(moreBtn)
+      }
     }
 
     section.append(head, items)

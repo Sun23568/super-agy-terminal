@@ -1,6 +1,6 @@
 import type { HistoryRecord } from './api'
 
-export const COLLAPSED_STORAGE_KEY = 'superter.history.collapsed'
+export const HISTORY_PAGE_SIZE = 5
 
 export type HistoryGroup = {
   key: string
@@ -71,46 +71,43 @@ export function groupHistoryByDir(records: HistoryRecord[]): HistoryGroup[] {
 
 export function isGroupCollapsed(
   groupKey: string,
-  collapsedKeys: ReadonlySet<string>,
+  expandedKeys: ReadonlySet<string>,
   isSearching: boolean,
   searchCollapsedKeys?: ReadonlySet<string>,
 ): boolean {
-  return isSearching ? Boolean(searchCollapsedKeys?.has(groupKey)) : collapsedKeys.has(groupKey)
+  return isSearching ? Boolean(searchCollapsedKeys?.has(groupKey)) : !expandedKeys.has(groupKey)
 }
 
-export function toggleCollapsedKey(
-  collapsedKeys: ReadonlySet<string>,
-  groupKey: string,
-): Set<string> {
-  const next = new Set(collapsedKeys)
+export function toggleGroupKey(keys: ReadonlySet<string>, groupKey: string): Set<string> {
+  const next = new Set(keys)
   if (next.has(groupKey)) next.delete(groupKey)
   else next.add(groupKey)
   return next
 }
 
-export function loadCollapsedKeys(storage?: Pick<Storage, 'getItem'>): Set<string> {
-  const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined)
-  if (!store) return new Set()
-  try {
-    const raw = store.getItem(COLLAPSED_STORAGE_KEY)
-    if (!raw) return new Set()
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return new Set()
-    return new Set(parsed.filter((item): item is string => typeof item === 'string'))
-  } catch {
-    return new Set()
-  }
+export function getVisibleRecordCount(
+  total: number,
+  loadedCount?: number,
+  pageSize = HISTORY_PAGE_SIZE,
+): number {
+  if (total <= 0) return 0
+  const limit = loadedCount !== undefined && loadedCount > 0 ? loadedCount : pageSize
+  return Math.min(total, limit)
 }
 
-export function saveCollapsedKeys(
-  keys: ReadonlySet<string>,
-  storage?: Pick<Storage, 'setItem'>,
-): void {
-  const store = storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined)
-  if (!store) return
-  try {
-    store.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify([...keys]))
-  } catch {
-    // ignore storage write failures
-  }
+export function loadMoreRecordCount(
+  total: number,
+  currentLoaded?: number,
+  pageSize = HISTORY_PAGE_SIZE,
+): number {
+  const current = getVisibleRecordCount(total, currentLoaded, pageSize)
+  return Math.min(total, current + pageSize)
+}
+
+export function getRemainingRecordCount(
+  total: number,
+  loadedCount?: number,
+  pageSize = HISTORY_PAGE_SIZE,
+): number {
+  return Math.max(0, total - getVisibleRecordCount(total, loadedCount, pageSize))
 }

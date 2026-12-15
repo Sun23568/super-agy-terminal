@@ -39,6 +39,20 @@ func TestToWindows(t *testing.T) {
 			wantOK:  true,
 		},
 		{
+			name:    "file URL wrapping wsl mnt path with percent-encoded CJK containing 0x9C byte",
+			baseDir: "",
+			input:   "file:///mnt/d/image-ruoshu/%E6%9C%AC%E5%9C%B0%E6%95%B0%E6%8D%AE/shootout/8_qwen21_official_selfie_v.png",
+			want:    `D:\image-ruoshu\本地数据\shootout\8_qwen21_official_selfie_v.png`,
+			wantOK:  true,
+		},
+		{
+			name:    "file URL wrapping wsl mnt path with percent-encoded CJK and line fragment",
+			baseDir: "",
+			input:   "file:///mnt/d/image-ruoshu/%E6%9C%AC%E5%9C%B0%E6%95%B0%E6%8D%AE/note.md#L10-L20",
+			want:    `D:\image-ruoshu\本地数据\note.md`,
+			wantOK:  true,
+		},
+		{
 			name:    "windows drive path with forward slashes",
 			baseDir: "",
 			input:   "D:/a/b",

@@ -1,4 +1,12 @@
-export type PaneInfo = { id: string; name: string; color: string; dir: string; convId: string; mode: 'agy' | 'plain' }
+export type PaneInfo = {
+  id: string
+  name: string
+  color: string
+  dir: string
+  convId: string
+  mode: 'agy' | 'plain'
+  permissionPolicy?: PermissionPolicy
+}
 export type HistoryRecord = {
   key: string
   convId: string
@@ -12,7 +20,8 @@ export type HistoryRecord = {
 export type RestoreResult = { pane: PaneInfo; focusExisting: boolean }
 export type ChangeDirResult = { pane: PaneInfo; changed: boolean }
 export type ResumeResult = { pane: PaneInfo; alreadyRunning: boolean }
-export type PaneRestartedPayload = { pane: PaneInfo; reason: 'dir' | 'resume' }
+export type PaneRestartedPayload = { pane: PaneInfo; reason: 'dir' | 'resume' | 'permission' }
+export type PermissionPolicyResult = { policy: PermissionPolicy; restarted: boolean }
 export type PaneAgyStatePayload = { id: string; state: 'running' | 'exited' }
 export type PaneRenamedPayload = { id: string; name: string }
 export type Mode = 'agy' | 'plain'
@@ -22,6 +31,8 @@ export type FileOpenRule = { ext: string; mode: FileOpenMode }
 export type FileOpenConfig = { defaultMode: FileOpenMode; dirMode: FileOpenMode; rules: FileOpenRule[] }
 export type { GitWorktreeItem, GitWorktreeList, PaneGitPayload } from './git-branch'
 import type { GitWorktreeList } from './git-branch'
+export type { PanePermissionPolicyPayload, PermissionPolicy } from './permission-policy'
+import type { PermissionPolicy } from './permission-policy'
 export type SavedClipboardImage = { winPath: string; wslPath: string; size: number }
 export type UsageBucket = {
   id: string
@@ -64,6 +75,8 @@ export const api = {
   closePane: (id: string): Promise<void> => app().ClosePane(id),
   renamePane: (id: string, name: string): Promise<void> => app().RenamePane(id, name),
   setPaneColor: (id: string, color: string): Promise<void> => app().SetPaneColor(id, color),
+  setPanePermissionPolicy: (id: string, policy: PermissionPolicy, cols: number, rows: number): Promise<PermissionPolicyResult> =>
+    app().SetPanePermissionPolicy(id, policy, cols, rows),
   listHistory: (query: string): Promise<HistoryRecord[]> => app().ListHistory(query),
   deleteHistory: (key: string): Promise<void> => app().DeleteHistory(key),
   pickDirectory: (): Promise<string> => app().PickDirectory(),

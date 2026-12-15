@@ -16,6 +16,7 @@ import (
 	"superter/internal/naming"
 	"superter/internal/palette"
 	"superter/internal/paths"
+	"superter/internal/perm"
 	"superter/internal/pty"
 	"superter/internal/shim"
 	"superter/internal/state"
@@ -64,12 +65,18 @@ var (
 )
 
 type Info struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Color  string `json:"color"`
-	Dir    string `json:"dir"`
-	ConvID string `json:"convId"`
-	Mode   string `json:"mode"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Color            string `json:"color"`
+	Dir              string `json:"dir"`
+	ConvID           string `json:"convId"`
+	Mode             string `json:"mode"`
+	PermissionPolicy string `json:"permissionPolicy,omitempty"`
+}
+
+type PermissionPolicyResult struct {
+	Policy    string `json:"policy"`
+	Restarted bool   `json:"restarted"`
 }
 
 type Events interface {
@@ -79,6 +86,7 @@ type Events interface {
 	Restarted(info Info, reason string)
 	AgyState(id string, state AgyState)
 	Renamed(id, name string)
+	PermissionPolicy(id, policy string)
 }
 
 type Deps struct {
@@ -228,13 +236,19 @@ func (m *Manager) Restore(key string, cols, rows int) (Info, bool, error) {
 	return got, false, err
 }
 
-func (m *Manager) buildCmd(mode Mode, convID string) string {
+func (m *Manager) buildCmd(mode Mode, convID string, policy perm.Policy) string {
 	cmd := m.d.CmdExe
 	switch mode {
 	case ModeAgy:
 		cmd += " /k agy"
+		if policy == perm.PolicyAllowAll {
+			cmd += " --dangerously-skip-permissions"
+		}
 	case ModeResume:
 		cmd += " /k agy -r " + convID
+		if policy == perm.PolicyAllowAll {
+			cmd += " --dangerously-skip-permissions"
+		}
 	}
 	return cmd
 }
@@ -244,15 +258,20 @@ func (m *Manager) start(info Info, mode Mode, carryKey string, nameSource NameSo
 	agyState := AgyStateNone
 	if mode == ModeAgy || mode == ModeResume {
 		info.Mode = string(ModeAgy)
+		info.PermissionPolicy = string(perm.PolicyAuto)
 		agyState = AgyStateStarting
+		_ = perm.WritePanePolicy(m.d.DataDir, info.ID, perm.PolicyAuto)
 	} else {
 		info.Mode = string(ModePlain)
+		info.PermissionPolicy = ""
+		perm.RemovePanePolicy(m.d.DataDir, info.ID)
 	}
 	if nameSource == "" {
 		nameSource = NameSourceDefault
 	}
 	os.Remove(shim.StatePathWin(m.d.DataDir, info.ID))
-	cmd := m.buildCmd(mode, info.ConvID)
+	startPolicy, _ := perm.Normalize(info.PermissionPolicy)
+	cmd := m.buildCmd(mode, info.ConvID, startPolicy)
 	sess, err := m.d.Start(pty.Options{CmdLine: cmd, Dir: info.Dir, Env: m.env(info.ID), Cols: cols, Rows: rows})
 	if err != nil {
 		return Info{}, err
@@ -317,15 +336,22 @@ func (m *Manager) attachSessionIO(p *pane, sess pty.Session, gen uint64) {
 }
 
 func (m *Manager) env(id string) []string {
-	out := make([]string, 0, len(m.d.BaseEnv)+3)
+	out := make([]string, 0, len(m.d.BaseEnv)+5)
 	seenPath := false
+	existingWSLENV := ""
 	for _, kv := range m.d.BaseEnv {
 		i := strings.IndexByte(kv, '=')
 		if i > 0 && strings.EqualFold(kv[:i], "PATH") {
 			kv = kv[:i+1] + m.d.ShimDir + ";" + kv[i+1:]
 			seenPath = true
 		}
-		if i > 0 && (strings.EqualFold(kv[:i], "SUPERTER_PANE_ID") || strings.EqualFold(kv[:i], "SUPERTER_STATE_FILE")) {
+		if i > 0 && strings.EqualFold(kv[:i], "WSLENV") {
+			existingWSLENV = kv[i+1:]
+			continue
+		}
+		if i > 0 && (strings.EqualFold(kv[:i], "SUPERTER_PANE_ID") ||
+			strings.EqualFold(kv[:i], "SUPERTER_STATE_FILE") ||
+			strings.EqualFold(kv[:i], "SUPERTER_PERM_DIR")) {
 			continue
 		}
 		out = append(out, kv)
@@ -333,7 +359,13 @@ func (m *Manager) env(id string) []string {
 	if !seenPath {
 		out = append(out, "PATH="+m.d.ShimDir)
 	}
-	return append(out, "SUPERTER_PANE_ID="+id, "SUPERTER_STATE_FILE="+shim.StatePathWin(m.d.DataDir, id))
+	wslEnv := perm.MergeWSLENV(existingWSLENV, "SUPERTER_PANE_ID", "SUPERTER_PERM_DIR")
+	return append(out,
+		"SUPERTER_PANE_ID="+id,
+		"SUPERTER_STATE_FILE="+shim.StatePathWin(m.d.DataDir, id),
+		"SUPERTER_PERM_DIR="+m.d.LogDirWSL,
+		"WSLENV="+wslEnv,
+	)
 }
 
 func (m *Manager) onConv(p *pane, id string) {
@@ -604,6 +636,69 @@ func (m *Manager) SetColor(id, color string) error {
 	return nil
 }
 
+// SetPermissionPolicy updates an open agy pane's permission policy.
+// Switching between auto/ask/deny applies immediately via PreToolUse hook;
+// entering or leaving allow_all restarts agy in-place to toggle --dangerously-skip-permissions.
+func (m *Manager) SetPermissionPolicy(id, rawPolicy string, cols, rows int) (PermissionPolicyResult, error) {
+	policy, err := perm.Normalize(rawPolicy)
+	if err != nil {
+		return PermissionPolicyResult{}, err
+	}
+
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+
+	m.mu.Lock()
+	p, ok := m.panes[id]
+	if !ok || p.closing {
+		m.mu.Unlock()
+		return PermissionPolicyResult{}, ErrNoSuchPane
+	}
+	if p.restarting {
+		m.mu.Unlock()
+		return PermissionPolicyResult{}, ErrRestarting
+	}
+	if p.info.Mode != string(ModeAgy) {
+		m.mu.Unlock()
+		return PermissionPolicyResult{}, ErrNotAgyPane
+	}
+	prev, prevErr := perm.Normalize(p.info.PermissionPolicy)
+	if prevErr != nil {
+		prev = perm.PolicyAuto
+	}
+	m.mu.Unlock()
+
+	if prev == policy {
+		return PermissionPolicyResult{Policy: string(policy), Restarted: false}, nil
+	}
+
+	if err := perm.WritePanePolicy(m.d.DataDir, id, policy); err != nil {
+		return PermissionPolicyResult{}, err
+	}
+
+	m.mu.Lock()
+	p, ok = m.panes[id]
+	if !ok || p.closing {
+		m.mu.Unlock()
+		perm.RemovePanePolicy(m.d.DataDir, id)
+		return PermissionPolicyResult{}, ErrNoSuchPane
+	}
+	p.info.PermissionPolicy = string(policy)
+	m.mu.Unlock()
+
+	needsRestart := prev == perm.PolicyAllowAll || policy == perm.PolicyAllowAll
+	if needsRestart {
+		if _, err := m.restartLocked(id, "", true, cols, rows, "permission"); err != nil {
+			return PermissionPolicyResult{}, err
+		}
+	}
+
+	if m.d.Events != nil {
+		m.d.Events.PermissionPolicy(id, string(policy))
+	}
+	return PermissionPolicyResult{Policy: string(policy), Restarted: needsRestart}, nil
+}
+
 func (m *Manager) Close(id string) error {
 	p, err := m.get(id)
 	if err != nil {
@@ -850,9 +945,18 @@ func (m *Manager) restartLocked(id, newDir string, carryConv bool, cols, rows in
 		m.mu.Unlock()
 		return Info{}, ErrNoSuchPane
 	}
+	curPolicy := p.info.PermissionPolicy
 	m.mu.Unlock()
 
-	cmd := m.buildCmd(launchMode, convID)
+	restartPolicy := perm.PolicyAuto
+	if paneMode == string(ModeAgy) {
+		if pol, err := perm.Normalize(curPolicy); err == nil {
+			restartPolicy = pol
+		}
+		_ = perm.WritePanePolicy(m.d.DataDir, id, restartPolicy)
+	}
+
+	cmd := m.buildCmd(launchMode, convID, restartPolicy)
 	newSess, err := m.d.Start(pty.Options{CmdLine: cmd, Dir: targetDir, Env: m.env(id), Cols: cols, Rows: rows})
 	if err != nil {
 		m.mu.Lock()
@@ -1050,6 +1154,7 @@ func (m *Manager) finish(p *pane) {
 	}
 	os.Remove(shim.LogPathWin(m.d.DataDir, p.info.ID))
 	os.Remove(shim.StatePathWin(m.d.DataDir, p.info.ID))
+	perm.RemovePanePolicy(m.d.DataDir, p.info.ID)
 	if m.d.Events != nil {
 		m.d.Events.Exit(p.info.ID)
 	}

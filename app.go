@@ -22,6 +22,7 @@ import (
 	"superter/internal/palette"
 	"superter/internal/pane"
 	"superter/internal/paths"
+	"superter/internal/perm"
 	"superter/internal/psguard"
 	"superter/internal/shim"
 	"superter/internal/state"
@@ -31,6 +32,7 @@ import (
 const wslDistro = "AgentDeck"
 const historyJSONL = `\\wsl.localhost\AgentDeck\home\agentdeck\.gemini\antigravity-cli\history.jsonl`
 const defaultBrainRoot = `\\wsl.localhost\AgentDeck\home\agentdeck\.gemini\antigravity-cli\brain`
+const defaultHooksJSON = `\\wsl.localhost\AgentDeck\home\agentdeck\.gemini\config\hooks.json`
 
 const (
 	gitPollInterval       = 5 * time.Second
@@ -178,6 +180,9 @@ func (e emitter) AgyState(id string, state pane.AgyState) {
 func (e emitter) Renamed(id, name string) {
 	e.a.emit("pane:renamed", map[string]string{"id": id, "name": name})
 }
+func (e emitter) PermissionPolicy(id, policy string) {
+	e.a.emit("pane:permission-policy", map[string]string{"id": id, "policy": policy})
+}
 
 func (a *App) alert(id, msg string) {
 	a.emit("pane:alert", map[string]string{"id": id, "message": msg})
@@ -222,6 +227,15 @@ func (a *App) startup(ctx context.Context) {
 	if _, err := shim.Install(shimDir, realAgy, logDirWSL); err != nil {
 		a.startErr = fmt.Errorf("写入 agy 垫片失败: %w", err)
 	}
+	var permHookWarn string
+	if _, err := perm.InstallHookScript(shimDir); err != nil {
+		permHookWarn = fmt.Sprintf("写入权限钩子脚本失败：%v", err)
+	} else if dataWSL != "" {
+		hookWSL := perm.HookScriptPathWSL(dataWSL + "/shim")
+		if _, err := perm.EnsureHooksConfig(defaultHooksJSON, hookWSL); err != nil {
+			permHookWarn = fmt.Sprintf("注册权限钩子配置失败：%v", err)
+		}
+	}
 
 	sysRoot := os.Getenv("SystemRoot")
 	if sysRoot == "" {
@@ -252,6 +266,9 @@ func (a *App) startup(ctx context.Context) {
 		}
 		if a.startErr != nil {
 			a.alert("", a.startErr.Error())
+		}
+		if permHookWarn != "" {
+			a.alert("", permHookWarn)
 		}
 	}()
 	go a.guard()
@@ -585,6 +602,11 @@ func (a *App) RenamePane(id, name string) error {
 func (a *App) SetPaneColor(id, color string) error {
 	a.wait()
 	return a.mgr.SetColor(id, color)
+}
+
+func (a *App) SetPanePermissionPolicy(id, policy string, cols, rows int) (pane.PermissionPolicyResult, error) {
+	a.wait()
+	return a.mgr.SetPermissionPolicy(id, policy, cols, rows)
 }
 
 func (a *App) ListHistory(query string) []history.Record {

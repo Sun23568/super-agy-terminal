@@ -2246,3 +2246,61 @@ func TestOpenExternalURLBinding(t *testing.T) {
 		t.Fatalf("expected user-facing browser open error, got %v", err)
 	}
 }
+
+func TestSetPanePermissionPolicyBinding(t *testing.T) {
+	tmp := t.TempDir()
+	os.MkdirAll(filepath.Join(tmp, "panes"), 0o755)
+	hist, err := history.Open(filepath.Join(tmp, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, _ := newReadyApp(t, state.State{}, hist)
+	var mu sync.Mutex
+	var policyEvents []map[string]string
+	app.emitFn = func(name string, payload any) {
+		if name != "pane:permission-policy" {
+			return
+		}
+		if m, ok := payload.(map[string]string); ok {
+			mu.Lock()
+			policyEvents = append(policyEvents, m)
+			mu.Unlock()
+		}
+	}
+	mgr := pane.New(pane.Deps{
+		Start:     func(pty.Options) (pty.Session, error) { return newFakeAppSession(), nil },
+		History:   hist,
+		Events:    emitter{app},
+		Follow:    func(ctx context.Context, _ string, _ func(string)) { <-ctx.Done() },
+		CmdExe:    "cmd.exe",
+		DataDir:   tmp,
+		LogDirWSL: "/mnt/c/superTer/panes",
+		CtrlCWait: time.Millisecond,
+	})
+	t.Cleanup(func() { mgr.CloseAll() })
+	app.mgr = mgr
+
+	info, err := app.CreatePane(tmp, string(pane.ModeAgy), 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.PermissionPolicy != "auto" {
+		t.Fatalf("initial permissionPolicy = %q, want auto", info.PermissionPolicy)
+	}
+
+	got, err := app.SetPanePermissionPolicy(info.ID, "deny", 80, 24)
+	if err != nil || got.Policy != "deny" || got.Restarted {
+		t.Fatalf("SetPanePermissionPolicy(deny) = (%+v, %v), want ({deny false}, nil)", got, err)
+	}
+
+	got, err = app.SetPanePermissionPolicy(info.ID, "allow_all", 80, 24)
+	if err != nil || got.Policy != "allow_all" || !got.Restarted {
+		t.Fatalf("SetPanePermissionPolicy(allow_all) = (%+v, %v), want ({allow_all true}, nil)", got, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(policyEvents) != 2 || policyEvents[0]["policy"] != "deny" || policyEvents[1]["policy"] != "allow_all" {
+		t.Fatalf("pane:permission-policy events = %#v", policyEvents)
+	}
+}

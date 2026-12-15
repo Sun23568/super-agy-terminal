@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"superter/internal/history"
+	"superter/internal/perm"
 	"superter/internal/pty"
 )
 
@@ -75,13 +76,19 @@ type renamedEvent struct {
 	name string
 }
 
+type permPolicyEvent struct {
+	id     string
+	policy string
+}
+
 type fakeEvents struct {
-	mu        sync.Mutex
-	exits     []string
-	exitC     chan string
-	restarts  []restartedEvent
-	agyStates []agyStateEvent
-	renames   []renamedEvent
+	mu           sync.Mutex
+	exits        []string
+	exitC        chan string
+	restarts     []restartedEvent
+	agyStates    []agyStateEvent
+	renames      []renamedEvent
+	permPolicies []permPolicyEvent
 }
 
 func (e *fakeEvents) Data(string, []byte) {}
@@ -105,6 +112,11 @@ func (e *fakeEvents) AgyState(id string, state AgyState) {
 func (e *fakeEvents) Renamed(id, name string) {
 	e.mu.Lock()
 	e.renames = append(e.renames, renamedEvent{id: id, name: name})
+	e.mu.Unlock()
+}
+func (e *fakeEvents) PermissionPolicy(id, policy string) {
+	e.mu.Lock()
+	e.permPolicies = append(e.permPolicies, permPolicyEvent{id: id, policy: policy})
 	e.mu.Unlock()
 }
 
@@ -1171,5 +1183,127 @@ func TestAutoRenameRejectedDuringRestartAndChangeDirRespectsConcurrentRename(t *
 	}
 	if rec, ok := e.hist.Get("c-restart"); !ok || rec.Name != "重启中手动命名" || rec.NameSource != string(NameSourceManual) {
 		t.Fatalf("history after concurrent rename during ChangeDir = %+v ok=%v", rec, ok)
+	}
+}
+
+func TestPermissionPolicyLifecycleAndEnv(t *testing.T) {
+	e := newEnv(t)
+	a := e.create(`D:\project\repo`, ModeAgy)
+	e.conv(a.ID, "c-perm")
+	if a.PermissionPolicy != string(perm.PolicyAuto) {
+		t.Fatalf("default agy permissionPolicy = %q, want auto", a.PermissionPolicy)
+	}
+
+	// Verify WSLENV and SUPERTER_PERM_DIR propagated to PTY env, and initial cmd has no skip flag.
+	e.mu.Lock()
+	startEnv := e.starts[0].Env
+	initCmd := e.starts[0].CmdLine
+	e.mu.Unlock()
+	if strings.Contains(initCmd, "--dangerously-skip-permissions") {
+		t.Fatalf("initial auto cmd should not contain skip flag: %q", initCmd)
+	}
+	if v, ok := envGet(startEnv, "SUPERTER_PERM_DIR"); !ok || v != e.m.d.LogDirWSL {
+		t.Fatalf("SUPERTER_PERM_DIR = %q (ok=%v), want %q", v, ok, e.m.d.LogDirWSL)
+	}
+	if v, ok := envGet(startEnv, "WSLENV"); !ok || !strings.Contains(v, "SUPERTER_PANE_ID") || !strings.Contains(v, "SUPERTER_PERM_DIR") {
+		t.Fatalf("WSLENV = %q (ok=%v), want SUPERTER_PANE_ID and SUPERTER_PERM_DIR", v, ok)
+	}
+
+	// Initial .perm file contains auto.
+	raw, err := os.ReadFile(perm.FilePathWin(e.m.d.DataDir, a.ID))
+	if err != nil {
+		t.Fatalf("read initial perm file: %v", err)
+	}
+	if strings.TrimSpace(string(raw)) != string(perm.PolicyAuto) {
+		t.Fatalf("initial perm file = %q, want auto", string(raw))
+	}
+
+	// Switching between auto/ask/deny applies hot without restarting PTY.
+	res, err := e.m.SetPermissionPolicy(a.ID, "ask", 80, 24)
+	if err != nil || res.Policy != string(perm.PolicyAsk) || res.Restarted {
+		t.Fatalf("SetPermissionPolicy(ask) = (%+v, %v), want hot switch", res, err)
+	}
+	res, err = e.m.SetPermissionPolicy(a.ID, "deny", 80, 24)
+	if err != nil || res.Policy != string(perm.PolicyDeny) || res.Restarted {
+		t.Fatalf("SetPermissionPolicy(deny) = (%+v, %v), want hot switch", res, err)
+	}
+	e.mu.Lock()
+	if len(e.starts) != 1 {
+		t.Fatalf("hot policy switch restarted PTY: starts=%d", len(e.starts))
+	}
+	e.mu.Unlock()
+
+	// Entering allow_all restarts in-place with -r <convID> --dangerously-skip-permissions.
+	res, err = e.m.SetPermissionPolicy(a.ID, "allow_all", 90, 30)
+	if err != nil || res.Policy != string(perm.PolicyAllowAll) || !res.Restarted {
+		t.Fatalf("SetPermissionPolicy(allow_all) = (%+v, %v), want restarted=true", res, err)
+	}
+	raw, _ = os.ReadFile(perm.FilePathWin(e.m.d.DataDir, a.ID))
+	if strings.TrimSpace(string(raw)) != string(perm.PolicyAllowAll) {
+		t.Fatalf("updated perm file = %q, want allow_all", string(raw))
+	}
+	e.mu.Lock()
+	if len(e.starts) != 2 {
+		t.Fatalf("expected 2 starts after allow_all, got %d", len(e.starts))
+	}
+	allowCmd := e.starts[1].CmdLine
+	e.mu.Unlock()
+	if !strings.Contains(allowCmd, "agy -r c-perm --dangerously-skip-permissions") {
+		t.Fatalf("allow_all cmd = %q, want -r c-perm --dangerously-skip-permissions", allowCmd)
+	}
+
+	// Repeating allow_all is a no-op without restarting.
+	res, err = e.m.SetPermissionPolicy(a.ID, "allow_all", 90, 30)
+	if err != nil || res.Policy != string(perm.PolicyAllowAll) || res.Restarted {
+		t.Fatalf("repeat allow_all = (%+v, %v), want restarted=false", res, err)
+	}
+
+	// Invalid policy rejected.
+	if _, err := e.m.SetPermissionPolicy(a.ID, "bogus", 80, 24); err == nil {
+		t.Fatal("expected error for invalid policy")
+	}
+
+	// Preserved across ChangeDir restart, still passing --dangerously-skip-permissions.
+	changedInfo, changed, err := e.m.ChangeDir(a.ID, `D:\project\repo2`, 80, 24)
+	if err != nil || !changed {
+		t.Fatalf("ChangeDir failed: changed=%v err=%v", changed, err)
+	}
+	if changedInfo.PermissionPolicy != string(perm.PolicyAllowAll) {
+		t.Fatalf("PermissionPolicy lost after ChangeDir: %q", changedInfo.PermissionPolicy)
+	}
+	e.mu.Lock()
+	dirCmd := e.starts[len(e.starts)-1].CmdLine
+	e.mu.Unlock()
+	if !strings.Contains(dirCmd, "--dangerously-skip-permissions") {
+		t.Fatalf("ChangeDir cmd lost skip flag: %q", dirCmd)
+	}
+
+	// Leaving allow_all back to auto restarts in-place and drops --dangerously-skip-permissions.
+	res, err = e.m.SetPermissionPolicy(a.ID, "auto", 80, 24)
+	if err != nil || res.Policy != string(perm.PolicyAuto) || !res.Restarted {
+		t.Fatalf("SetPermissionPolicy(auto) from allow_all = (%+v, %v), want restarted=true", res, err)
+	}
+	e.mu.Lock()
+	backCmd := e.starts[len(e.starts)-1].CmdLine
+	e.mu.Unlock()
+	if strings.Contains(backCmd, "--dangerously-skip-permissions") || !strings.Contains(backCmd, "agy -r c-perm") {
+		t.Fatalf("auto cmd after leaving allow_all = %q, want -r c-perm without skip flag", backCmd)
+	}
+
+	// Plain pane has empty policy and rejects SetPermissionPolicy.
+	plain := e.create(`D:\project\repo`, ModePlain)
+	if plain.PermissionPolicy != "" {
+		t.Fatalf("plain permissionPolicy = %q, want empty", plain.PermissionPolicy)
+	}
+	if _, err := e.m.SetPermissionPolicy(plain.ID, "deny", 80, 24); !errors.Is(err, ErrNotAgyPane) {
+		t.Fatalf("plain SetPermissionPolicy err = %v, want ErrNotAgyPane", err)
+	}
+
+	// Closing pane cleans up .perm file.
+	if err := e.m.Close(a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(perm.FilePathWin(e.m.d.DataDir, a.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected .perm file removed on close, err=%v", err)
 	}
 }

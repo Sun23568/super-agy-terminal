@@ -1,8 +1,9 @@
 import { Terminal, type IDisposable } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
-import { api, b64ToBytes, type PaneGitPayload, type PaneInfo } from './api'
+import { api, b64ToBytes, type PaneGitPayload, type PaneInfo, type PermissionPolicy } from './api'
 import { formatBranchDisplay, suppressTitlebarDrag } from './git-branch'
+import { formatPermissionButton } from './permission-policy'
 import { actionFor } from './keys'
 import { FONT_DEFAULT, accumulateWheel, clampFont, wheelDeltaPx } from './font'
 import { STATUS_ENABLED, initialStatus, onKey, onOutput, type StatusState } from './status'
@@ -22,6 +23,7 @@ export type PaneHooks = {
   onContextMenu: (id: string, x: number, y: number) => void
   onBranchClick?: (id: string, anchor: HTMLElement) => void
   onDirClick?: (id: string) => void
+  onPermissionClick?: (id: string, anchor: HTMLElement) => void
   onResumeClick?: (id: string) => void
   onUsageClick?: () => void
   onToast?: (msg: string) => void
@@ -37,6 +39,7 @@ export class PaneView {
   private nameEl: HTMLElement
   private branchEl: HTMLElement
   private dirEl: HTMLElement
+  private permBtn: HTMLButtonElement
   private usageBtn: HTMLButtonElement
   private alertEl: HTMLElement
   private dotEl: HTMLElement
@@ -81,13 +84,16 @@ export class PaneView {
     this.branchEl.className = 'branch hidden'
     this.dirEl = document.createElement('span')
     this.dirEl.className = 'dir clickable'
+    this.permBtn = document.createElement('button')
+    this.permBtn.type = 'button'
+    this.permBtn.className = 'perm-btn hidden'
     this.usageBtn = document.createElement('button')
     this.usageBtn.type = 'button'
     this.usageBtn.className = 'usage-btn'
     this.usageBtn.textContent = '用量'
     this.usageBtn.title = '查看账号用量 /usage (Ctrl+Shift+U)'
     if (STATUS_ENABLED) this.bar.append(this.dotEl)
-    this.bar.append(this.nameEl, this.alertEl, this.branchEl, this.dirEl, this.usageBtn)
+    this.bar.append(this.nameEl, this.alertEl, this.branchEl, this.dirEl, this.permBtn, this.usageBtn)
 
     this.exitBannerEl = document.createElement('div')
     this.exitBannerEl.className = 'exit-banner hidden'
@@ -217,6 +223,19 @@ export class PaneView {
       e.stopPropagation()
       this.hooks.onDirClick?.(this.id)
     })
+    this.permBtn.addEventListener('mousedown', (e) => {
+      e.stopPropagation()
+      suppressTitlebarDrag(this.bar, window)
+      this.hooks.onFocus(this.id)
+    })
+    this.permBtn.addEventListener('dragstart', (e) => {
+      e.preventDefault()
+      e.stopPropagation()
+    })
+    this.permBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      this.hooks.onPermissionClick?.(this.id, this.permBtn)
+    })
     this.usageBtn.addEventListener('mousedown', (e) => {
       e.stopPropagation()
       suppressTitlebarDrag(this.bar, window)
@@ -332,7 +351,7 @@ export class PaneView {
     this.renderExitBanner()
   }
 
-  onRestarted(info: PaneInfo, reason: 'dir' | 'resume') {
+  onRestarted(info: PaneInfo, reason: 'dir' | 'resume' | 'permission') {
     this.info = info
     this.exitBannerState = resetExitBanner()
     this.resuming = false
@@ -354,6 +373,11 @@ export class PaneView {
     this.branchEl.classList.toggle('clickable', d.clickable)
     this.branchEl.classList.toggle('worktree', d.isWorktree)
     this.branchEl.classList.toggle('manual', d.manual)
+  }
+
+  setPermissionPolicy(policy: PermissionPolicy) {
+    this.info = { ...this.info, permissionPolicy: policy }
+    this.renderPermission()
   }
 
   alert(msg: string) {
@@ -468,12 +492,20 @@ export class PaneView {
     this.exitBannerBtn.disabled = view.disabled
   }
 
+  private renderPermission() {
+    const d = formatPermissionButton(this.info.mode, this.info.permissionPolicy)
+    this.permBtn.className = d.visible ? `perm-btn ${d.badgeClass}` : 'perm-btn hidden'
+    this.permBtn.textContent = d.text
+    this.permBtn.title = d.title
+  }
+
   private render() {
     this.bar.style.background = this.info.color
     this.nameEl.textContent = this.info.name
     this.nameEl.title = this.info.name
     this.dirEl.textContent = this.info.dir
     this.dirEl.title = `${this.info.dir}\n点击更改工作目录`
+    this.renderPermission()
   }
 
   private scheduleFit() {

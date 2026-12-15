@@ -24,6 +24,7 @@
 | `Ctrl+Shift+R` | `Ctrl+C` 退出后原地重新进入当前对话 |
 | `Ctrl+Shift+Backspace` | 一键清空当前对话输入框（终端输入框 / 多行输入浮层） |
 | `Ctrl+Shift+U` | 打开 / 关闭账号用量面板（`/usage`） |
+| `Ctrl+Shift+M` | 循环切换当前 `agy` 格子的权限标准（自动 / 默认通过 / 询问 / 默认不通过） |
 | `Ctrl+Shift+W` | 关闭当前窗格 |
 | `Ctrl+Shift+Enter` | 放大 / 还原当前窗格 |
 | `Ctrl+Shift+H` | 打开 / 收起历史窗口侧边栏 |

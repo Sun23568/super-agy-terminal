@@ -1,13 +1,15 @@
 import { describe, expect, test } from 'vitest'
 import type { HistoryRecord } from './api'
 import {
+  HISTORY_PAGE_SIZE,
   dirDisplayName,
+  getRemainingRecordCount,
+  getVisibleRecordCount,
   groupHistoryByDir,
   isGroupCollapsed,
-  loadCollapsedKeys,
+  loadMoreRecordCount,
   normalizeDirKey,
-  saveCollapsedKeys,
-  toggleCollapsedKey,
+  toggleGroupKey,
 } from './history-groups'
 
 function rec(overrides: Partial<HistoryRecord> & { key: string }): HistoryRecord {
@@ -107,58 +109,60 @@ describe('groupHistoryByDir', () => {
 })
 
 describe('collapse state', () => {
-  test('默认展开，切换后变为收起，再切换恢复展开', () => {
+  test('默认收起，切换后变为展开，再切换恢复收起', () => {
     const initial = new Set<string>()
-    expect(isGroupCollapsed('d:\\project\\superter', initial, false)).toBe(false)
+    expect(isGroupCollapsed('d:\\project\\superter', initial, false)).toBe(true)
 
-    const collapsed = toggleCollapsedKey(initial, 'd:\\project\\superter')
+    const expanded = toggleGroupKey(initial, 'd:\\project\\superter')
     expect(initial.size).toBe(0)
-    expect(isGroupCollapsed('d:\\project\\superter', collapsed, false)).toBe(true)
-
-    const expanded = toggleCollapsedKey(collapsed, 'd:\\project\\superter')
     expect(isGroupCollapsed('d:\\project\\superter', expanded, false)).toBe(false)
+
+    const collapsedAgain = toggleGroupKey(expanded, 'd:\\project\\superter')
+    expect(isGroupCollapsed('d:\\project\\superter', collapsedAgain, false)).toBe(true)
   })
 
-  test('搜索时自动展开已收起的分组，且不修改原收起集合', () => {
-    const collapsed = new Set<string>(['d:\\project\\superter'])
-    expect(isGroupCollapsed('d:\\project\\superter', collapsed, true)).toBe(false)
-    expect(isGroupCollapsed('d:\\project\\superter', collapsed, false)).toBe(true)
+  test('搜索时自动展开默认收起的分组，且不影响原展开集合', () => {
+    const expanded = new Set<string>()
+    expect(isGroupCollapsed('d:\\project\\superter', expanded, true)).toBe(false)
+    expect(isGroupCollapsed('d:\\project\\superter', expanded, false)).toBe(true)
   })
 
-  test('搜索期间手动收起仅影响本次搜索态，不影响已记住的收起集合', () => {
-    const persisted = new Set<string>()
-    const duringSearch = toggleCollapsedKey(new Set<string>(), 'd:\\project\\superter')
-    expect(isGroupCollapsed('d:\\project\\superter', persisted, true, duringSearch)).toBe(true)
-    expect(isGroupCollapsed('d:\\project\\superter', persisted, false, duringSearch)).toBe(false)
+  test('搜索期间手动收起仅影响本次搜索态，不影响非搜索展开集合', () => {
+    const expanded = new Set<string>(['d:\\project\\superter'])
+    const duringSearch = toggleGroupKey(new Set<string>(), 'd:\\project\\superter')
+    expect(isGroupCollapsed('d:\\project\\superter', expanded, true, duringSearch)).toBe(true)
+    expect(isGroupCollapsed('d:\\project\\superter', expanded, false, duringSearch)).toBe(false)
+  })
+})
+
+describe('pagination helpers', () => {
+  test('每次默认最多展示 5 条并按 5 条递增加载', () => {
+    expect(HISTORY_PAGE_SIZE).toBe(5)
+    expect(getVisibleRecordCount(0)).toBe(0)
+    expect(getRemainingRecordCount(0)).toBe(0)
+
+    expect(getVisibleRecordCount(3)).toBe(3)
+    expect(getRemainingRecordCount(3)).toBe(0)
+
+    expect(getVisibleRecordCount(5)).toBe(5)
+    expect(getRemainingRecordCount(5)).toBe(0)
+
+    expect(getVisibleRecordCount(12)).toBe(5)
+    expect(getRemainingRecordCount(12)).toBe(7)
+
+    const second = loadMoreRecordCount(12)
+    expect(second).toBe(10)
+    expect(getVisibleRecordCount(12, second)).toBe(10)
+    expect(getRemainingRecordCount(12, second)).toBe(2)
+
+    const third = loadMoreRecordCount(12, second)
+    expect(third).toBe(12)
+    expect(getVisibleRecordCount(12, third)).toBe(12)
+    expect(getRemainingRecordCount(12, third)).toBe(0)
   })
 
-  test('持久化读写收起状态并容错处理异常数据', () => {
-    const map = new Map<string, string>()
-    const fakeStorage = {
-      getItem: (k: string) => map.get(k) ?? null,
-      setItem: (k: string, v: string) => {
-        map.set(k, v)
-      },
-    }
-
-    saveCollapsedKeys(new Set(['d:\\a', 'd:\\b']), fakeStorage)
-    expect([...loadCollapsedKeys(fakeStorage)].sort()).toEqual(['d:\\a', 'd:\\b'])
-
-    map.set('superter.history.collapsed', '{broken json')
-    expect(loadCollapsedKeys(fakeStorage).size).toBe(0)
-
-    map.set('superter.history.collapsed', '"not-an-array"')
-    expect(loadCollapsedKeys(fakeStorage).size).toBe(0)
-
-    const throwingStorage = {
-      getItem: () => {
-        throw new Error('blocked')
-      },
-      setItem: () => {
-        throw new Error('quota')
-      },
-    }
-    expect(loadCollapsedKeys(throwingStorage).size).toBe(0)
-    expect(() => saveCollapsedKeys(new Set(['d:\\a']), throwingStorage)).not.toThrow()
+  test('总数减少时可见数量不超过总数', () => {
+    expect(getVisibleRecordCount(7, 10)).toBe(7)
+    expect(getRemainingRecordCount(7, 10)).toBe(0)
   })
 })

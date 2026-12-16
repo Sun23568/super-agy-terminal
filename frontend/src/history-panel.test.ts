@@ -143,6 +143,8 @@ async function flushMicrotasks() {
 describe('HistoryPanel behavior', () => {
   let mockListHistory: ReturnType<typeof vi.fn<(q: string) => Promise<HistoryRecord[]>>>
   let mockDeleteHistory: ReturnType<typeof vi.fn<(key: string) => Promise<void>>>
+  let mockDeleteHistoryDir: ReturnType<typeof vi.fn<(dir: string) => Promise<number>>>
+  let mockDeleteHistoryBatch: ReturnType<typeof vi.fn<(keys: string[]) => Promise<number>>>
   let mockConfirm: ReturnType<typeof vi.fn<(msg: string) => boolean>>
 
   beforeEach(() => {
@@ -152,6 +154,8 @@ describe('HistoryPanel behavior', () => {
     }
     mockListHistory = vi.fn<(q: string) => Promise<HistoryRecord[]>>()
     mockDeleteHistory = vi.fn<(key: string) => Promise<void>>()
+    mockDeleteHistoryDir = vi.fn<(dir: string) => Promise<number>>()
+    mockDeleteHistoryBatch = vi.fn<(keys: string[]) => Promise<number>>()
     mockConfirm = vi.fn<(msg: string) => boolean>(() => true)
     ;(globalThis as any).window = {
       setTimeout: globalThis.setTimeout.bind(globalThis),
@@ -162,6 +166,8 @@ describe('HistoryPanel behavior', () => {
           App: {
             ListHistory: (q: string) => mockListHistory(q),
             DeleteHistory: (key: string) => mockDeleteHistory(key),
+            DeleteHistoryDir: (dir: string) => mockDeleteHistoryDir(dir),
+            DeleteHistoryBatch: (keys: string[]) => mockDeleteHistoryBatch(keys),
           },
         },
       },
@@ -324,5 +330,140 @@ describe('HistoryPanel behavior', () => {
     expect(root.findAll((el) => el.classList.contains('history-group'))[0].classList.contains('collapsed')).toBe(false)
     expect(root.findAll((el) => el.classList.contains('history-item'))).toHaveLength(10)
     expect(root.findAll((el) => el.classList.contains('history-more'))).toHaveLength(0)
+  })
+
+  test('非搜索态可直接删除整个目录分组（收起状态也可删除）并刷新列表', async () => {
+    const { HistoryPanel } = await import('./history-panel')
+    const alphaRecs = makeRecords('D:\\project\\alpha', 3, 'a')
+    const betaRecs = makeRecords('D:\\project\\beta', 2, 'b')
+    mockListHistory
+      .mockResolvedValueOnce([...alphaRecs, ...betaRecs])
+      .mockResolvedValueOnce(betaRecs)
+    mockDeleteHistoryDir.mockResolvedValue(3)
+
+    const onPick = vi.fn()
+    const panel = new HistoryPanel(onPick, () => {})
+    const root = panel.el as unknown as FakeElement
+    panel.show()
+    await flushMicrotasks()
+
+    const groups = root.findAll((el) => el.classList.contains('history-group'))
+    expect(groups).toHaveLength(2)
+    expect(groups[0].classList.contains('collapsed')).toBe(true)
+
+    const delGroupBtn = groups[0].findAll((el) => el.classList.contains('history-group-del'))[0]
+    expect(delGroupBtn).toBeDefined()
+    expect(delGroupBtn.textContent).toBe('删除')
+
+    const stopPropagation = vi.fn()
+    delGroupBtn.click({ stopPropagation })
+    await flushMicrotasks()
+
+    expect(stopPropagation).toHaveBeenCalledTimes(1)
+    expect(mockConfirm).toHaveBeenCalledTimes(1)
+    expect(mockConfirm.mock.calls[0][0]).toContain('alpha')
+    expect(mockConfirm.mock.calls[0][0]).toContain('3')
+    expect(mockDeleteHistoryDir).toHaveBeenCalledWith('D:\\project\\alpha')
+    expect(mockDeleteHistoryBatch).not.toHaveBeenCalled()
+    expect(onPick).not.toHaveBeenCalled()
+
+    const remainingGroups = root.findAll((el) => el.classList.contains('history-group'))
+    expect(remainingGroups).toHaveLength(1)
+    expect(remainingGroups[0].findAll((el) => el.classList.contains('history-group-name'))[0].textContent).toBe('beta')
+  })
+
+  test('取消确认时不删除目录或对话', async () => {
+    const { HistoryPanel } = await import('./history-panel')
+    mockListHistory.mockResolvedValue(makeRecords('D:\\project\\alpha', 2, 'a'))
+    mockConfirm.mockReturnValue(false)
+
+    const panel = new HistoryPanel(() => {}, () => {})
+    const root = panel.el as unknown as FakeElement
+    panel.show()
+    await flushMicrotasks()
+
+    // Cancel group delete
+    root.findAll((el) => el.classList.contains('history-group-del'))[0].click({ stopPropagation() {} })
+    await flushMicrotasks()
+    expect(mockDeleteHistoryDir).not.toHaveBeenCalled()
+
+    // Expand and cancel conversation delete
+    root.findAll((el) => el.classList.contains('history-group-head'))[0].click()
+    root.findAll((el) => el.classList.contains('history-del'))[0].click({ stopPropagation() {} })
+    await flushMicrotasks()
+    expect(mockDeleteHistory).not.toHaveBeenCalled()
+    expect(root.findAll((el) => el.classList.contains('history-item'))).toHaveLength(2)
+  })
+
+  test('未指定目录分组支持整组删除', async () => {
+    const { HistoryPanel } = await import('./history-panel')
+    mockListHistory.mockResolvedValueOnce(makeRecords('', 2, 'u')).mockResolvedValueOnce([])
+    mockDeleteHistoryDir.mockResolvedValue(2)
+
+    const panel = new HistoryPanel(() => {}, () => {})
+    const root = panel.el as unknown as FakeElement
+    panel.show()
+    await flushMicrotasks()
+
+    root.findAll((el) => el.classList.contains('history-group-del'))[0].click({ stopPropagation() {} })
+    await flushMicrotasks()
+
+    expect(mockConfirm.mock.calls[0][0]).toContain('未指定目录')
+    expect(mockDeleteHistoryDir).toHaveBeenCalledWith('')
+    expect(root.findAll((el) => el.classList.contains('history-empty'))).toHaveLength(1)
+  })
+
+  test('搜索态删除目录分组仅删除当前命中的对话条目', async () => {
+    const { HistoryPanel } = await import('./history-panel')
+    const allRecs = makeRecords('D:\\project\\alpha', 4, 'task')
+    const matched = allRecs.slice(0, 2)
+    mockListHistory
+      .mockResolvedValueOnce(allRecs)
+      .mockResolvedValueOnce(matched)
+      .mockResolvedValueOnce([])
+    mockDeleteHistoryBatch.mockResolvedValue(2)
+
+    const panel = new HistoryPanel(() => {}, () => {})
+    const root = panel.el as unknown as FakeElement
+    panel.show()
+    await flushMicrotasks()
+
+    const input = root.findAll((el) => el.tagName === 'INPUT')[0]
+    input.value = 'task'
+    input.dispatch('input')
+    vi.advanceTimersByTime(150)
+    await flushMicrotasks()
+
+    const delGroupBtn = root.findAll((el) => el.classList.contains('history-group-del'))[0]
+    delGroupBtn.click({ stopPropagation() {} })
+    await flushMicrotasks()
+
+    expect(mockConfirm.mock.calls[0][0]).toContain('当前匹配')
+    expect(mockDeleteHistoryDir).not.toHaveBeenCalled()
+    expect(mockDeleteHistoryBatch).toHaveBeenCalledWith(['task-2', 'task-1'])
+  })
+
+  test('删除失败时触发错误回调且恢复可继续删除状态', async () => {
+    const { HistoryPanel } = await import('./history-panel')
+    const recs = makeRecords('D:\\project\\alpha', 2, 'a')
+    mockListHistory.mockResolvedValue(recs)
+    mockDeleteHistoryDir.mockRejectedValueOnce(new Error('disk full')).mockResolvedValueOnce(2)
+
+    const onError = vi.fn()
+    const panel = new HistoryPanel(() => {}, () => {}, onError)
+    const root = panel.el as unknown as FakeElement
+    panel.show()
+    await flushMicrotasks()
+
+    const delGroupBtn = root.findAll((el) => el.classList.contains('history-group-del'))[0]
+    delGroupBtn.click({ stopPropagation() {} })
+    await flushMicrotasks()
+
+    expect(onError).toHaveBeenCalledWith('删除失败：disk full')
+
+    // Subsequent delete still works after failure
+    delGroupBtn.click({ stopPropagation() {} })
+    await flushMicrotasks()
+    expect(mockDeleteHistoryDir).toHaveBeenCalledTimes(2)
   })
 })

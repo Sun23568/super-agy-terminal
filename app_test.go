@@ -2304,3 +2304,40 @@ func TestSetPanePermissionPolicyBinding(t *testing.T) {
 		t.Fatalf("pane:permission-policy events = %#v", policyEvents)
 	}
 }
+
+func TestAppDeleteHistoryDirAndBatch(t *testing.T) {
+	tmp := t.TempDir()
+	hist, err := history.Open(filepath.Join(tmp, "history.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	for _, r := range []history.Record{
+		{Key: "a1", ConvID: "a1", Name: "alpha-1", Dir: `D:\project\alpha`, ClosedAt: base},
+		{Key: "a2", ConvID: "a2", Name: "alpha-2", Dir: `d:/project/alpha/`, ClosedAt: base.Add(time.Minute)},
+		{Key: "b1", ConvID: "b1", Name: "beta-1", Dir: `D:\project\beta`, ClosedAt: base.Add(2 * time.Minute)},
+		{Key: "b2", ConvID: "b2", Name: "beta-2", Dir: `D:\project\beta`, ClosedAt: base.Add(3 * time.Minute)},
+	} {
+		if err := hist.Upsert(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	app, _ := newReadyApp(t, state.State{}, hist)
+
+	deleted, err := app.DeleteHistoryDir(`D:\project\alpha`)
+	if err != nil || deleted != 2 {
+		t.Fatalf("DeleteHistoryDir = (%d, %v), want (2, nil)", deleted, err)
+	}
+	if got := app.ListHistory(""); len(got) != 2 || got[0].Key != "b2" || got[1].Key != "b1" {
+		t.Fatalf("ListHistory after DeleteHistoryDir = %+v", got)
+	}
+
+	deleted, err = app.DeleteHistoryBatch([]string{"b1"})
+	if err != nil || deleted != 1 {
+		t.Fatalf("DeleteHistoryBatch = (%d, %v), want (1, nil)", deleted, err)
+	}
+	if got := app.ListHistory(""); len(got) != 1 || got[0].Key != "b2" {
+		t.Fatalf("ListHistory after DeleteHistoryBatch = %+v", got)
+	}
+}

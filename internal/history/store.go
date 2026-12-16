@@ -93,6 +93,85 @@ func (s *Store) Delete(key string) error {
 	return s.save()
 }
 
+// NormalizeDirKey canonicalizes a record directory for grouping and deletion,
+// matching frontend/src/history-groups.ts.
+func NormalizeDirKey(dir string) string {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		return ""
+	}
+	if isDriveRoot(trimmed) {
+		return strings.ToLower(trimmed[:1]) + `:\`
+	}
+	if strings.TrimRight(trimmed, "/") == "" {
+		return "/"
+	}
+	s := strings.ReplaceAll(trimmed, "/", `\`)
+	s = strings.TrimRight(s, `\`)
+	return strings.ToLower(s)
+}
+
+func isDriveRoot(s string) bool {
+	if len(s) < 3 || s[1] != ':' {
+		return false
+	}
+	c := s[0]
+	isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+	return isAlpha && strings.TrimRight(s[2:], `/\`) == ""
+}
+
+// DeleteByDir deletes all records whose normalized Dir matches dir,
+// returning the number of deleted records.
+func (s *Store) DeleteByDir(dir string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if disk, ok := readDisk(s.path); ok {
+		s.recs = disk
+	}
+	target := NormalizeDirKey(dir)
+	deleted := 0
+	for k, r := range s.recs {
+		if NormalizeDirKey(r.Dir) == target {
+			delete(s.recs, k)
+			deleted++
+		}
+	}
+	if deleted == 0 {
+		return 0, nil
+	}
+	if err := s.save(); err != nil {
+		return 0, err
+	}
+	return deleted, nil
+}
+
+// DeleteMany deletes all records matching any key in keys,
+// returning the number of deleted records.
+func (s *Store) DeleteMany(keys []string) (int, error) {
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if disk, ok := readDisk(s.path); ok {
+		s.recs = disk
+	}
+	deleted := 0
+	for _, k := range keys {
+		if _, ok := s.recs[k]; ok {
+			delete(s.recs, k)
+			deleted++
+		}
+	}
+	if deleted == 0 {
+		return 0, nil
+	}
+	if err := s.save(); err != nil {
+		return 0, err
+	}
+	return deleted, nil
+}
+
 func (s *Store) Get(key string) (Record, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

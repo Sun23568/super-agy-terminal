@@ -9,6 +9,11 @@ import {
   type HistoryGroup,
 } from './history-groups'
 
+function formatError(err: unknown): string {
+  if (err instanceof Error) return err.message
+  return String(err)
+}
+
 export class HistoryPanel {
   readonly el: HTMLElement
   private input: HTMLInputElement
@@ -20,9 +25,14 @@ export class HistoryPanel {
   private searchCollapsed = new Set<string>()
   private loadedCounts = new Map<string, number>()
   private searchLoadedCounts = new Map<string, number>()
+  private deleting = false
   open = false
 
-  constructor(private onPick: (rec: HistoryRecord) => void, private onClose: () => void) {
+  constructor(
+    private onPick: (rec: HistoryRecord) => void,
+    private onClose: () => void,
+    private onError?: (msg: string) => void,
+  ) {
     this.el = document.createElement('aside')
     this.el.className = 'history hidden'
     const head = document.createElement('div')
@@ -109,6 +119,9 @@ export class HistoryPanel {
     const section = document.createElement('section')
     section.className = collapsed ? 'history-group collapsed' : 'history-group'
 
+    const header = document.createElement('div')
+    header.className = 'history-group-header'
+
     const head = document.createElement('button')
     head.type = 'button'
     head.className = 'history-group-head'
@@ -146,6 +159,19 @@ export class HistoryPanel {
       head.append(path)
     }
 
+    const delBtn = document.createElement('button')
+    delBtn.type = 'button'
+    delBtn.className = 'history-group-del'
+    delBtn.textContent = '删除'
+    delBtn.title = isSearching ? '删除该目录下当前匹配的对话' : '删除该目录的全部历史对话'
+    delBtn.setAttribute('aria-label', `删除目录 ${g.label}`)
+    delBtn.onclick = (e) => {
+      e.stopPropagation()
+      void this.deleteGroup(g, isSearching)
+    }
+
+    header.append(head, delBtn)
+
     const items = document.createElement('div')
     items.className = 'history-group-items'
     if (!collapsed) {
@@ -166,8 +192,51 @@ export class HistoryPanel {
       }
     }
 
-    section.append(head, items)
+    section.append(header, items)
     return section
+  }
+
+  private async deleteGroup(g: HistoryGroup, isSearching: boolean) {
+    if (this.deleting) return
+    const confirmMsg = isSearching
+      ? `删除目录「${g.label}」下当前匹配的 ${g.records.length} 条历史对话？`
+      : g.fullPath
+        ? `删除目录「${g.label}」下的全部 ${g.records.length} 条历史对话？\n${g.fullPath}`
+        : `删除「${g.label}」下的全部 ${g.records.length} 条历史对话？`
+    if (!window.confirm(confirmMsg)) return
+
+    this.deleting = true
+    try {
+      if (isSearching) {
+        await api.deleteHistoryBatch(g.records.map((r) => r.key))
+        this.searchCollapsed.delete(g.key)
+        this.searchLoadedCounts.delete(g.key)
+      } else {
+        await api.deleteHistoryDir(g.fullPath)
+        this.expanded.delete(g.key)
+        this.loadedCounts.delete(g.key)
+      }
+      await this.refresh()
+    } catch (err) {
+      this.onError?.(`删除失败：${formatError(err)}`)
+    } finally {
+      this.deleting = false
+    }
+  }
+
+  private async deleteItem(r: HistoryRecord) {
+    if (this.deleting) return
+    if (!window.confirm(`删除历史对话「${r.name}」？`)) return
+
+    this.deleting = true
+    try {
+      await api.deleteHistory(r.key)
+      await this.refresh()
+    } catch (err) {
+      this.onError?.(`删除失败：${formatError(err)}`)
+    } finally {
+      this.deleting = false
+    }
   }
 
   private item(r: HistoryRecord) {
@@ -177,15 +246,18 @@ export class HistoryPanel {
     bar.className = 'history-bar'
     bar.style.background = r.color
     const name = document.createElement('span')
+    name.className = 'history-name'
     name.textContent = r.name
+    name.title = r.name
     const del = document.createElement('button')
+    del.type = 'button'
     del.className = 'history-del'
     del.textContent = '删除'
-    del.onclick = async (e) => {
+    del.title = '删除该历史对话'
+    del.setAttribute('aria-label', `删除对话 ${r.name}`)
+    del.onclick = (e) => {
       e.stopPropagation()
-      if (!window.confirm(`删除历史记录「${r.name}」？`)) return
-      await api.deleteHistory(r.key)
-      this.refresh()
+      void this.deleteItem(r)
     }
     bar.append(name, del)
     row.append(bar)

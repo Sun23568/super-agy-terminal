@@ -179,3 +179,121 @@ func TestPersistNameSourceAndLegacyDefaults(t *testing.T) {
 		t.Fatalf("legacy = %+v ok=%v", oldRec, ok)
 	}
 }
+
+func TestNormalizeDirKey(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{`D:\Project\superTer\`, `d:\project\superter`},
+		{`d:/project/superter`, `d:\project\superter`},
+		{`D:\`, `d:\`},
+		{`d:/`, `d:\`},
+		{`/`, `/`},
+		{`///`, `/`},
+		{`/mnt/d/project/superTer/`, `\mnt\d\project\superter`},
+		{``, ``},
+		{`   `, ``},
+	}
+	for _, tc := range cases {
+		if got := NormalizeDirKey(tc.in); got != tc.want {
+			t.Errorf("NormalizeDirKey(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestDeleteByDir(t *testing.T) {
+	s, p := open(t)
+	s.Upsert(Record{Key: "a1", Name: "a1", Dir: `D:\Project\alpha`, ClosedAt: tm(10)})
+	s.Upsert(Record{Key: "a2", Name: "a2", Dir: `d:/project/alpha/`, ClosedAt: tm(11)})
+	s.Upsert(Record{Key: "sub", Name: "sub", Dir: `D:\project\alpha\sub`, ClosedAt: tm(12)})
+	s.Upsert(Record{Key: "b1", Name: "b1", Dir: `D:\project\beta`, ClosedAt: tm(13)})
+	s.Upsert(Record{Key: "u1", Name: "u1", Dir: "", ClosedAt: tm(14)})
+	s.Upsert(Record{Key: "u2", Name: "u2", Dir: "   ", ClosedAt: tm(15)})
+
+	n, err := s.DeleteByDir(`D:\project\alpha`)
+	if err != nil || n != 2 {
+		t.Fatalf("DeleteByDir(alpha) = (%d, %v), want (2, nil)", n, err)
+	}
+	s2, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s2.Get("a1"); ok {
+		t.Fatal("a1 should be deleted")
+	}
+	if _, ok := s2.Get("a2"); ok {
+		t.Fatal("a2 should be deleted")
+	}
+	if _, ok := s2.Get("sub"); !ok {
+		t.Fatal("subdirectory record sub should be preserved")
+	}
+	if _, ok := s2.Get("b1"); !ok {
+		t.Fatal("b1 should be preserved")
+	}
+
+	// Delete empty/whitespace dir group ("未指定目录")
+	n, err = s.DeleteByDir("")
+	if err != nil || n != 2 {
+		t.Fatalf("DeleteByDir('') = (%d, %v), want (2, nil)", n, err)
+	}
+	if l := s.List(""); len(l) != 2 {
+		t.Fatalf("remaining = %+v, want 2 records (sub, b1)", l)
+	}
+
+	// Non-matching directory is a no-op
+	n, err = s.DeleteByDir(`D:\project\missing`)
+	if err != nil || n != 0 {
+		t.Fatalf("DeleteByDir(missing) = (%d, %v), want (0, nil)", n, err)
+	}
+}
+
+func TestDeleteByDirMultiInstance(t *testing.T) {
+	s1, p := open(t)
+	s1.Upsert(Record{Key: "a1", Dir: `D:\project\alpha`, ClosedAt: tm(10)})
+	s2, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.Upsert(Record{Key: "a2", Dir: `d:/project/alpha/`, ClosedAt: tm(11)})
+	s2.Upsert(Record{Key: "b1", Dir: `D:\project\beta`, ClosedAt: tm(12)})
+
+	n, err := s1.DeleteByDir(`D:\project\alpha`)
+	if err != nil || n != 2 {
+		t.Fatalf("DeleteByDir(alpha) = (%d, %v), want (2, nil)", n, err)
+	}
+	if _, ok := s2.Get("b1"); !ok {
+		t.Fatal("b1 from other instance should be preserved")
+	}
+	if _, ok := s2.Get("a2"); ok {
+		t.Fatal("a2 in deleted dir should be removed")
+	}
+}
+
+func TestDeleteMany(t *testing.T) {
+	s1, p := open(t)
+	s1.Upsert(Record{Key: "k1", Dir: `D:\project\alpha`, ClosedAt: tm(10)})
+	s1.Upsert(Record{Key: "k2", Dir: `D:\project\alpha`, ClosedAt: tm(11)})
+	s2, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.Upsert(Record{Key: "k3", Dir: `D:\project\alpha`, ClosedAt: tm(12)})
+
+	n, err := s1.DeleteMany(nil)
+	if err != nil || n != 0 {
+		t.Fatalf("DeleteMany(nil) = (%d, %v), want (0, nil)", n, err)
+	}
+	n, err = s1.DeleteMany([]string{"k1", "k2", "missing"})
+	if err != nil || n != 2 {
+		t.Fatalf("DeleteMany = (%d, %v), want (2, nil)", n, err)
+	}
+	s3, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := s3.List("")
+	if len(l) != 1 || l[0].Key != "k3" {
+		t.Fatalf("remaining = %+v, want [k3]", l)
+	}
+}

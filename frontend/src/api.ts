@@ -79,6 +79,8 @@ export const api = {
     app().SetPanePermissionPolicy(id, policy, cols, rows),
   listHistory: (query: string): Promise<HistoryRecord[]> => app().ListHistory(query),
   deleteHistory: (key: string): Promise<void> => app().DeleteHistory(key),
+  deleteHistoryDir: (dir: string): Promise<number> => app().DeleteHistoryDir(dir),
+  deleteHistoryBatch: (keys: string[]): Promise<number> => app().DeleteHistoryBatch(keys),
   pickDirectory: (): Promise<string> => app().PickDirectory(),
   listRecentDirs: (): Promise<string[]> => app().ListRecentDirs(),
   removeRecentDir: (dir: string): Promise<void> => app().RemoveRecentDir(dir),

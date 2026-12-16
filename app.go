@@ -619,6 +619,16 @@ func (a *App) DeleteHistory(key string) error {
 	return a.hist.Delete(key)
 }
 
+func (a *App) DeleteHistoryDir(dir string) (int, error) {
+	a.wait()
+	return a.hist.DeleteByDir(dir)
+}
+
+func (a *App) DeleteHistoryBatch(keys []string) (int, error) {
+	a.wait()
+	return a.hist.DeleteMany(keys)
+}
+
 func (a *App) PickDirectory() (string, error) {
 	a.wait()
 	return runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{Title: "选择工作目录", DefaultDirectory: a.lastDir()})

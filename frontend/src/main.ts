@@ -47,7 +47,11 @@ let zoomed: string | null = null
 let palette: string[] = []
 let dragging: string | null = null
 
-const history = new HistoryPanel(pick, () => focusPane(focused))
+const history = new HistoryPanel(
+  pick,
+  () => focusPane(focused),
+  (msg) => toast(msg),
+)
 document.body.append(history.el)
 const dirPicker = new DirPicker(
   (dir) => newPane('row', 'agy', dir),

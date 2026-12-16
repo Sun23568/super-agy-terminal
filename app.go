@@ -236,6 +236,10 @@ func (a *App) startup(ctx context.Context) {
 			permHookWarn = fmt.Sprintf("注册权限钩子配置失败：%v", err)
 		}
 	}
+	var bashEnvWSL string
+	if _, err := perm.InstallBashEnvScript(shimDir); err == nil && dataWSL != "" {
+		bashEnvWSL = perm.BashEnvPathWSL(dataWSL + "/shim")
+	}
 
 	sysRoot := os.Getenv("SystemRoot")
 	if sysRoot == "" {
@@ -255,6 +259,7 @@ func (a *App) startup(ctx context.Context) {
 		ShimDir:      shimDir,
 		DataDir:      dataDir,
 		LogDirWSL:    logDirWSL,
+		BashEnvWSL:   bashEnvWSL,
 		HistoryJSONL: historyJSONL,
 		CtrlCWait:    2 * time.Second,
 	})

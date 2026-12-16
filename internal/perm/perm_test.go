@@ -143,6 +143,77 @@ func TestInstallHookScriptUsesLF(t *testing.T) {
 	}
 }
 
+func TestInstallBashEnvScriptUsesLFAndExecutes(t *testing.T) {
+	dir := t.TempDir()
+	p, err := InstallBashEnvScript(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte("\r")) {
+		t.Fatal("wsl-bash-env.sh must use pure LF line endings")
+	}
+	if got := BashEnvPathWSL("/mnt/c/superTer/shim/"); got != "/mnt/c/superTer/shim/wsl-bash-env.sh" {
+		t.Fatalf("BashEnvPathWSL = %q", got)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash unavailable")
+	}
+	fakeHome := t.TempDir()
+	localBin := filepath.Join(fakeHome, ".local", "bin")
+	goBin := filepath.Join(fakeHome, ".local", "go", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(goBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("bash", "-c", `printf '%s|%s\n' "$PATH" "$PYTHONUNBUFFERED"`)
+	cmd.Env = []string{
+		"HOME=" + fakeHome,
+		"PATH=/usr/bin:/bin",
+		"BASH_ENV=" + p,
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash failed: %v, out=%s", err, string(out))
+	}
+	parts := strings.SplitN(strings.TrimSpace(string(out)), "|", 2)
+	if len(parts) != 2 {
+		t.Fatalf("unexpected output %q", string(out))
+	}
+	if !strings.HasPrefix(parts[0], localBin+":"+goBin+":") {
+		t.Fatalf("PATH = %q, want prefix %q", parts[0], localBin+":"+goBin+":")
+	}
+	if parts[1] != "1" {
+		t.Fatalf("PYTHONUNBUFFERED = %q, want 1", parts[1])
+	}
+
+	// Existing PYTHONUNBUFFERED must be preserved.
+	cmd2 := exec.Command("bash", "-c", `printf '%s\n' "$PYTHONUNBUFFERED"`)
+	cmd2.Env = []string{
+		"HOME=" + fakeHome,
+		"PATH=/usr/bin:/bin",
+		"BASH_ENV=" + p,
+		"PYTHONUNBUFFERED=0",
+	}
+	out2, err := cmd2.CombinedOutput()
+	if err != nil {
+		t.Fatalf("bash preserve failed: %v, out=%s", err, string(out2))
+	}
+	if strings.TrimSpace(string(out2)) != "0" {
+		t.Fatalf("existing PYTHONUNBUFFERED overwritten: %q", string(out2))
+	}
+}
+
 func TestHookScriptBehaviorOnPOSIX(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX sh test runs on Linux/macOS")
@@ -165,7 +236,13 @@ func TestHookScriptBehaviorOnPOSIX(t *testing.T) {
 	runHook := func(paneID string, stdinJSON string) map[string]any {
 		t.Helper()
 		cmd := exec.Command("sh", scriptPath)
-		env := append([]string{}, os.Environ()...)
+		env := make([]string, 0, len(os.Environ())+2)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "SUPERTER_PANE_ID=") || strings.HasPrefix(kv, "SUPERTER_PERM_DIR=") {
+				continue
+			}
+			env = append(env, kv)
+		}
 		if paneID != "" {
 			env = append(env, "SUPERTER_PANE_ID="+paneID, "SUPERTER_PERM_DIR="+permDir)
 		}
@@ -183,6 +260,11 @@ func TestHookScriptBehaviorOnPOSIX(t *testing.T) {
 	}
 
 	cmdPayload := `{"cwd":"/ws","workspacePaths":["/ws"],"artifactDirectoryPath":"/brain/c1","toolCall":{"name":"run_command","args":{"CommandLine":"ls","BypassSandbox":true}}}`
+	cmdWithTimeoutPayload := `{"cwd":"/ws","workspacePaths":["/ws"],"artifactDirectoryPath":"/brain/c1","toolCall":{"name":"run_command","args":{"CommandLine":"ls","NotificationTimeoutSeconds":15}}}`
+	cmdDaemonPayload := `{"cwd":"/ws","workspacePaths":["/ws"],"artifactDirectoryPath":"/brain/c1","toolCall":{"name":"run_command","args":{"CommandLine":"python.exe server.py","IsDaemon":true}}}`
+	cmdExePayload := `{"cwd":"/ws","workspacePaths":["/ws"],"artifactDirectoryPath":"/brain/c1","toolCall":{"name":"run_command","args":{"CommandLine":"/mnt/d/tools/Python311/python.exe -m unittest"}}}`
+	cmdExeWithTimeoutPayload := `{"cwd":"/ws","workspacePaths":["/ws"],"artifactDirectoryPath":"/brain/c1","toolCall":{"name":"run_command","args":{"CommandLine":"timeout 10 'C:\\Python311\\python.exe' review.py","NotificationTimeoutSeconds":20}}}`
+	cmdExeAlreadyGuardedPayload := `{"cwd":"/ws","workspacePaths":["/ws"],"artifactDirectoryPath":"/brain/c1","toolCall":{"name":"run_command","args":{"CommandLine":"exec < /dev/null\npython.exe review.py","NotificationTimeoutSeconds":10}}}`
 	readInsidePayload := `{"cwd":"/ws","workspacePaths":["/ws"],"artifactDirectoryPath":"/brain/c1","toolCall":{"name":"read_file","args":{"Path":"/ws/src/main.go"}}}`
 	readOutsidePayload := `{"cwd":"/ws","workspacePaths":["/ws"],"artifactDirectoryPath":"/brain/c1","toolCall":{"name":"read_file","args":{"Path":"/etc/passwd"}}}`
 	readTraversalPayload := `{"cwd":"/ws","workspacePaths":["/ws"],"artifactDirectoryPath":"/brain/c1","toolCall":{"name":"read_file","args":{"Path":"/ws/../etc/passwd"}}}`
@@ -202,28 +284,74 @@ func TestHookScriptBehaviorOnPOSIX(t *testing.T) {
 		t.Fatalf("missing file got %v, want {}", res)
 	}
 
-	// 3. auto -> passthrough {}
+	// 3. auto -> passthrough {} for non-run_command, daemon, and already-guarded run_command;
+	// injects NotificationTimeoutSeconds and exec < /dev/null guard when needed.
 	if err := WritePanePolicy(dir, "p1", PolicyAuto); err != nil {
 		t.Fatal(err)
 	}
-	if res := runHook("p1", cmdPayload); len(res) != 0 {
-		t.Fatalf("auto got %v, want {}", res)
+	for name, payload := range map[string]string{
+		"readInside":        readInsidePayload,
+		"cmdWithTimeout":    cmdWithTimeoutPayload,
+		"cmdDaemon":         cmdDaemonPayload,
+		"cmdExeGuarded":     cmdExeAlreadyGuardedPayload,
+	} {
+		if res := runHook("p1", payload); len(res) != 0 {
+			t.Fatalf("auto %s got %v, want {}", name, res)
+		}
+	}
+	resAutoCmd := runHook("p1", cmdPayload)
+	if _, hasDecision := resAutoCmd["decision"]; hasDecision {
+		t.Fatalf("auto cmd must not set decision, got %v", resAutoCmd)
+	}
+	ow, _ := resAutoCmd["overwrite"].(map[string]any)
+	if ow["NotificationTimeoutSeconds"] != float64(DefaultNotificationTimeoutSeconds) || len(ow) != 1 {
+		t.Fatalf("auto cmd overwrite = %v, want only NotificationTimeoutSeconds=%d", ow, DefaultNotificationTimeoutSeconds)
 	}
 
-	// 4. allow_all -> auto_approve
+	resExe := runHook("p1", cmdExePayload)
+	owExe, _ := resExe["overwrite"].(map[string]any)
+	if owExe["NotificationTimeoutSeconds"] != float64(DefaultNotificationTimeoutSeconds) {
+		t.Fatalf("auto exe timeout overwrite = %v", owExe)
+	}
+	if owExe["CommandLine"] != "exec < /dev/null\n/mnt/d/tools/Python311/python.exe -m unittest" {
+		t.Fatalf("auto exe CommandLine overwrite = %q", owExe["CommandLine"])
+	}
+
+	resExeTimeout := runHook("p1", cmdExeWithTimeoutPayload)
+	owExeTimeout, _ := resExeTimeout["overwrite"].(map[string]any)
+	if _, hasTimeout := owExeTimeout["NotificationTimeoutSeconds"]; hasTimeout {
+		t.Fatalf("must preserve existing NotificationTimeoutSeconds, got %v", owExeTimeout)
+	}
+	if owExeTimeout["CommandLine"] != "exec < /dev/null\ntimeout 10 'C:\\Python311\\python.exe' review.py" {
+		t.Fatalf("single-quoted exe CommandLine overwrite = %q", owExeTimeout["CommandLine"])
+	}
+
+	// 4. allow_all -> auto_approve (+ overwrite for run_command when guard applies)
 	if err := WritePanePolicy(dir, "p1", PolicyAllowAll); err != nil {
 		t.Fatal(err)
 	}
-	if res := runHook("p1", cmdPayload); res["decision"] != "auto_approve" {
-		t.Fatalf("allow_all got %v", res)
+	resAllowCmd := runHook("p1", cmdPayload)
+	if resAllowCmd["decision"] != "auto_approve" {
+		t.Fatalf("allow_all cmd got %v", resAllowCmd)
+	}
+	if ow, _ := resAllowCmd["overwrite"].(map[string]any); ow["NotificationTimeoutSeconds"] != float64(DefaultNotificationTimeoutSeconds) {
+		t.Fatalf("allow_all cmd missing timeout overwrite: %v", resAllowCmd)
+	}
+	resAllowRead := runHook("p1", readInsidePayload)
+	if resAllowRead["decision"] != "auto_approve" || resAllowRead["overwrite"] != nil {
+		t.Fatalf("allow_all read got %v", resAllowRead)
 	}
 
-	// 5. ask -> ask
+	// 5. ask -> ask (+ overwrite for run_command when guard applies)
 	if err := WritePanePolicy(dir, "p1", PolicyAsk); err != nil {
 		t.Fatal(err)
 	}
-	if res := runHook("p1", cmdPayload); res["decision"] != "ask" {
-		t.Fatalf("ask got %v", res)
+	resAskCmd := runHook("p1", cmdExePayload)
+	if resAskCmd["decision"] != "ask" {
+		t.Fatalf("ask cmd got %v", resAskCmd)
+	}
+	if ow, _ := resAskCmd["overwrite"].(map[string]any); ow["CommandLine"] == nil || ow["NotificationTimeoutSeconds"] != float64(DefaultNotificationTimeoutSeconds) {
+		t.Fatalf("ask exe cmd missing overwrite: %v", resAskCmd)
 	}
 
 	// 6. deny (read-only protection mode)
@@ -240,9 +368,10 @@ func TestHookScriptBehaviorOnPOSIX(t *testing.T) {
 			t.Fatalf("deny mode %s should allow, got %v", name, res)
 		}
 	}
-	// Denied: run_command, write_file, edit_file, mcp, read outside, traversal
+	// Denied: run_command (even with .exe), write_file, edit_file, mcp, read outside, traversal
 	for name, payload := range map[string]string{
 		"cmd":           cmdPayload,
+		"cmdExe":        cmdExePayload,
 		"write":         writePayload,
 		"edit":          editPayload,
 		"mcp":           mcpPayload,
@@ -252,6 +381,9 @@ func TestHookScriptBehaviorOnPOSIX(t *testing.T) {
 		res := runHook("p1", payload)
 		if res["decision"] != "deny" {
 			t.Fatalf("deny mode %s should deny, got %v", name, res)
+		}
+		if res["overwrite"] != nil {
+			t.Fatalf("deny mode %s must not emit overwrite, got %v", name, res)
 		}
 		if reason, _ := res["reason"].(string); !strings.Contains(reason, "默认不通过") {
 			t.Fatalf("deny mode %s unexpected reason: %q", name, reason)

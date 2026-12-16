@@ -22,6 +22,10 @@ const (
 // HookName is the dedicated top-level key managed by superTer inside hooks.json.
 const HookName = "superter-permission-policy"
 
+// DefaultNotificationTimeoutSeconds is injected into non-daemon run_command tool calls
+// that omit NotificationTimeoutSeconds so background commands cannot stall silently.
+const DefaultNotificationTimeoutSeconds = 30
+
 // Valid reports whether p is a supported permission policy.
 func Valid(p Policy) bool {
 	switch p {
@@ -88,7 +92,7 @@ func HookScriptPathWSL(shimDirWSL string) string {
 func HookScriptContent() string {
 	return strings.Join([]string{
 		"#!/bin/sh",
-		"# Managed by superTer. Controls per-pane agy PreToolUse permission policy.",
+		"# Managed by superTer. Controls per-pane agy PreToolUse permission policy and run_command anti-hang guard.",
 		`if [ -z "${SUPERTER_PANE_ID:-}" ] || [ -z "${SUPERTER_PERM_DIR:-}" ]; then`,
 		`  printf '{}\n'`,
 		`  exit 0`,
@@ -99,18 +103,52 @@ func HookScriptContent() string {
 		`  exit 0`,
 		`fi`,
 		`POLICY="$(tr -d '\r\n \t' < "$POLICY_FILE" 2>/dev/null || true)"`,
+		`emit_with_guard() {`,
+		`  _decision="$1"`,
+		`  if command -v jq >/dev/null 2>&1; then`,
+		`    jq -c --arg decision "$_decision" --argjson defTimeout ` + fmt.Sprintf("%d", DefaultNotificationTimeoutSeconds) + ` '`,
+		`      def needs_exe_guard($cmd):`,
+		`        ($cmd | type == "string") and ($cmd != "") and`,
+		`        ($cmd | test("(^|[\\s/\\\\\"\u0027=;(&|])[^\\s/\\\\\"\u0027=;(&|]+\\.exe(\\s|[\"\u0027&|;)]|$)"; "i")) and`,
+		`        ($cmd | test("^[ \\t]*exec[ \\t]+<[ \\t]*/dev/null([ \\t;]|\\r?\\n|$)") | not);`,
+		`      def cmd_overwrite:`,
+		`        if ((.toolCall.name // "") == "run_command") then`,
+		`          (.toolCall.args // {}) as $a |`,
+		`          (($a.IsDaemon // false) == true) as $daemon |`,
+		`          ($a.CommandLine // "") as $cmd |`,
+		`          (`,
+		`            {}`,
+		`            + (if ($daemon | not) and (($a.NotificationTimeoutSeconds // 0) | (type != "number" or . <= 0)) then`,
+		`                {"NotificationTimeoutSeconds": $defTimeout}`,
+		`               else {} end)`,
+		`            + (if ($daemon | not) and needs_exe_guard($cmd) then`,
+		`                {"CommandLine": ("exec < /dev/null\n" + $cmd)}`,
+		`               else {} end)`,
+		`          )`,
+		`        else`,
+		`          {}`,
+		`        end;`,
+		`      cmd_overwrite as $ow |`,
+		`      (if $decision != "" then {"decision": $decision} else {} end)`,
+		`      + (if ($ow | length) > 0 then {"overwrite": $ow} else {} end)`,
+		`    ' 2>/dev/null && exit 0`,
+		`  fi`,
+		`  if [ -n "$_decision" ]; then`,
+		`    printf '{"decision":"%s"}\n' "$_decision"`,
+		`  else`,
+		`    printf '{}\n'`,
+		`  fi`,
+		`  exit 0`,
+		`}`,
 		`case "$POLICY" in`,
 		`  ""|auto)`,
-		`    printf '{}\n'`,
-		`    exit 0`,
+		`    emit_with_guard ""`,
 		`    ;;`,
 		`  allow_all)`,
-		`    printf '{"decision":"auto_approve"}\n'`,
-		`    exit 0`,
+		`    emit_with_guard "auto_approve"`,
 		`    ;;`,
 		`  ask)`,
-		`    printf '{"decision":"ask"}\n'`,
-		`    exit 0`,
+		`    emit_with_guard "ask"`,
 		`    ;;`,
 		`  deny)`,
 		`    if command -v jq >/dev/null 2>&1; then`,
@@ -149,8 +187,7 @@ func HookScriptContent() string {
 		`    exit 0`,
 		`    ;;`,
 		`  *)`,
-		`    printf '{}\n'`,
-		`    exit 0`,
+		`    emit_with_guard ""`,
 		`    ;;`,
 		`esac`,
 	}, "\n") + "\n"
@@ -167,6 +204,51 @@ func InstallHookScript(shimDir string) (string, error) {
 		return p, nil
 	}
 	if err := writeFileAtomic(p, want, 0o755); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+// BashEnvScriptPathWin returns the Windows path to the installed WSL BASH_ENV script.
+func BashEnvScriptPathWin(shimDir string) string {
+	return filepath.Join(shimDir, "wsl-bash-env.sh")
+}
+
+// BashEnvPathWSL returns the WSL path to the installed WSL BASH_ENV script.
+func BashEnvPathWSL(shimDirWSL string) string {
+	return strings.TrimRight(shimDirWSL, "/") + "/wsl-bash-env.sh"
+}
+
+// BashEnvScriptContent returns the WSL BASH_ENV snippet (pure LF) that prepends
+// native Linux toolchains to PATH and defaults Python output to unbuffered.
+func BashEnvScriptContent() string {
+	return strings.Join([]string{
+		"# Managed by superTer. Prepends native Linux toolchains to PATH in non-interactive WSL bash shells.",
+		`for _st_d in "/opt/node-agentdeck/bin" "$HOME/.local/go/bin" "$HOME/.local/bin"; do`,
+		`  if [ -d "$_st_d" ]; then`,
+		`    case ":${PATH:-}:" in`,
+		`      *":$_st_d:"*) ;;`,
+		`      *) PATH="$_st_d${PATH:+:$PATH}" ;;`,
+		`    esac`,
+		`  fi`,
+		`done`,
+		`unset _st_d`,
+		`export PATH`,
+		`export PYTHONUNBUFFERED="${PYTHONUNBUFFERED:-1}"`,
+	}, "\n") + "\n"
+}
+
+// InstallBashEnvScript writes wsl-bash-env.sh into shimDir when missing or changed.
+func InstallBashEnvScript(shimDir string) (string, error) {
+	if err := os.MkdirAll(shimDir, 0o755); err != nil {
+		return "", err
+	}
+	p := BashEnvScriptPathWin(shimDir)
+	want := []byte(BashEnvScriptContent())
+	if old, err := os.ReadFile(p); err == nil && bytes.Equal(old, want) {
+		return p, nil
+	}
+	if err := writeFileAtomic(p, want, 0o644); err != nil {
 		return "", err
 	}
 	return p, nil

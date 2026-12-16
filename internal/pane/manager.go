@@ -102,6 +102,7 @@ type Deps struct {
 	ShimDir      string
 	DataDir      string
 	LogDirWSL    string
+	BashEnvWSL   string
 	HistoryJSONL string
 	CtrlCWait    time.Duration
 }
@@ -336,8 +337,10 @@ func (m *Manager) attachSessionIO(p *pane, sess pty.Session, gen uint64) {
 }
 
 func (m *Manager) env(id string) []string {
-	out := make([]string, 0, len(m.d.BaseEnv)+5)
+	out := make([]string, 0, len(m.d.BaseEnv)+7)
 	seenPath := false
+	seenBashEnv := false
+	seenPyUnbuf := false
 	existingWSLENV := ""
 	for _, kv := range m.d.BaseEnv {
 		i := strings.IndexByte(kv, '=')
@@ -349,6 +352,12 @@ func (m *Manager) env(id string) []string {
 			existingWSLENV = kv[i+1:]
 			continue
 		}
+		if i > 0 && strings.EqualFold(kv[:i], "BASH_ENV") {
+			seenBashEnv = true
+		}
+		if i > 0 && strings.EqualFold(kv[:i], "PYTHONUNBUFFERED") {
+			seenPyUnbuf = true
+		}
 		if i > 0 && (strings.EqualFold(kv[:i], "SUPERTER_PANE_ID") ||
 			strings.EqualFold(kv[:i], "SUPERTER_STATE_FILE") ||
 			strings.EqualFold(kv[:i], "SUPERTER_PERM_DIR")) {
@@ -359,7 +368,15 @@ func (m *Manager) env(id string) []string {
 	if !seenPath {
 		out = append(out, "PATH="+m.d.ShimDir)
 	}
-	wslEnv := perm.MergeWSLENV(existingWSLENV, "SUPERTER_PANE_ID", "SUPERTER_PERM_DIR")
+	wslKeys := []string{"SUPERTER_PANE_ID", "SUPERTER_PERM_DIR", "PYTHONUNBUFFERED"}
+	if m.d.BashEnvWSL != "" && !seenBashEnv {
+		out = append(out, "BASH_ENV="+m.d.BashEnvWSL)
+		wslKeys = append(wslKeys, "BASH_ENV")
+	}
+	if !seenPyUnbuf {
+		out = append(out, "PYTHONUNBUFFERED=1")
+	}
+	wslEnv := perm.MergeWSLENV(existingWSLENV, wslKeys...)
 	return append(out,
 		"SUPERTER_PANE_ID="+id,
 		"SUPERTER_STATE_FILE="+shim.StatePathWin(m.d.DataDir, id),

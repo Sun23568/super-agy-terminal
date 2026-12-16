@@ -1205,8 +1205,11 @@ func TestPermissionPolicyLifecycleAndEnv(t *testing.T) {
 	if v, ok := envGet(startEnv, "SUPERTER_PERM_DIR"); !ok || v != e.m.d.LogDirWSL {
 		t.Fatalf("SUPERTER_PERM_DIR = %q (ok=%v), want %q", v, ok, e.m.d.LogDirWSL)
 	}
-	if v, ok := envGet(startEnv, "WSLENV"); !ok || !strings.Contains(v, "SUPERTER_PANE_ID") || !strings.Contains(v, "SUPERTER_PERM_DIR") {
-		t.Fatalf("WSLENV = %q (ok=%v), want SUPERTER_PANE_ID and SUPERTER_PERM_DIR", v, ok)
+	if v, ok := envGet(startEnv, "WSLENV"); !ok || !strings.Contains(v, "SUPERTER_PANE_ID") || !strings.Contains(v, "SUPERTER_PERM_DIR") || !strings.Contains(v, "PYTHONUNBUFFERED") {
+		t.Fatalf("WSLENV = %q (ok=%v), want SUPERTER_PANE_ID, SUPERTER_PERM_DIR and PYTHONUNBUFFERED", v, ok)
+	}
+	if v, ok := envGet(startEnv, "PYTHONUNBUFFERED"); !ok || v != "1" {
+		t.Fatalf("PYTHONUNBUFFERED = %q (ok=%v), want 1", v, ok)
 	}
 
 	// Initial .perm file contains auto.
@@ -1305,5 +1308,32 @@ func TestPermissionPolicyLifecycleAndEnv(t *testing.T) {
 	}
 	if _, err := os.Stat(perm.FilePathWin(e.m.d.DataDir, a.ID)); !os.IsNotExist(err) {
 		t.Fatalf("expected .perm file removed on close, err=%v", err)
+	}
+}
+
+func TestBashEnvAndPythonUnbufferedInjection(t *testing.T) {
+	e := newEnv(t)
+	e.m.d.BashEnvWSL = "/mnt/c/data/shim/wsl-bash-env.sh"
+	e.create(`D:\project\repo`, ModeAgy)
+	gotEnv := e.lastStart().Env
+	if v, ok := envGet(gotEnv, "BASH_ENV"); !ok || v != "/mnt/c/data/shim/wsl-bash-env.sh" {
+		t.Fatalf("BASH_ENV = %q (ok=%v), want /mnt/c/data/shim/wsl-bash-env.sh", v, ok)
+	}
+	if v, ok := envGet(gotEnv, "PYTHONUNBUFFERED"); !ok || v != "1" {
+		t.Fatalf("PYTHONUNBUFFERED = %q (ok=%v), want 1", v, ok)
+	}
+	if v, ok := envGet(gotEnv, "WSLENV"); !ok || !strings.Contains(v, "BASH_ENV") || !strings.Contains(v, "PYTHONUNBUFFERED") {
+		t.Fatalf("WSLENV = %q (ok=%v), want BASH_ENV and PYTHONUNBUFFERED", v, ok)
+	}
+
+	// Preserve existing user BASH_ENV and PYTHONUNBUFFERED when already set in BaseEnv.
+	e.m.d.BaseEnv = append(e.m.d.BaseEnv, "BASH_ENV=/custom/env.sh", "PYTHONUNBUFFERED=0")
+	e.create(`D:\project\repo`, ModeAgy)
+	gotEnv2 := e.lastStart().Env
+	if v, _ := envGet(gotEnv2, "BASH_ENV"); v != "/custom/env.sh" {
+		t.Fatalf("user BASH_ENV overwritten: %q", v)
+	}
+	if v, _ := envGet(gotEnv2, "PYTHONUNBUFFERED"); v != "0" {
+		t.Fatalf("user PYTHONUNBUFFERED overwritten: %q", v)
 	}
 }

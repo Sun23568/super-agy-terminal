@@ -2,10 +2,12 @@ package state
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // MaxRecentDirs is the default maximum number of persisted recent directories.
@@ -195,6 +197,10 @@ var DefaultSnippets = []Snippet{
 	{Title: "/compact", Text: "/compact"},
 }
 
+// ErrCorrupt is returned by LoadWithErr when state.json contains invalid JSON
+// and has been moved aside to a .bad-<timestamp> backup.
+var ErrCorrupt = errors.New("state file corrupt")
+
 type State struct {
 	LastDir           string         `json:"lastDir"`
 	RecentDirs        []string       `json:"recentDirs,omitempty"`
@@ -203,28 +209,73 @@ type State struct {
 	SnippetsSeeded    bool           `json:"snippetsSeeded,omitempty"`
 	FileOpen          FileOpenConfig `json:"fileOpen,omitempty"`
 	FileOpenSeeded    bool           `json:"fileOpenSeeded,omitempty"`
+	UpdateProxy       string         `json:"updateProxy,omitempty"`
+	SkippedVersion    string         `json:"skippedVersion,omitempty"`
 }
 
+// Load loads state from path, ignoring corrupt file errors.
 func Load(path string) State {
-	var s State
-	if data, err := os.ReadFile(path); err == nil {
-		json.Unmarshal(data, &s)
-	}
+	s, _ := LoadWithErr(path)
 	return s
 }
 
-// Save writes atomically (temp file + rename).
+// LoadWithErr reads state from path. If JSON decoding fails, it backs up the
+// corrupt file to <path>.bad-<timestamp> and returns ErrCorrupt.
+func LoadWithErr(path string) (State, error) {
+	var s State
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return s, nil
+		}
+		return s, err
+	}
+	if err := json.Unmarshal(data, &s); err != nil {
+		bad := fmt.Sprintf("%s.bad-%s", path, time.Now().Format("20060102-150405"))
+		_ = os.Rename(path, bad)
+		return State{}, fmt.Errorf("%w: backed up to %s", ErrCorrupt, bad)
+	}
+	return s, nil
+}
+
+// Save writes atomically using a unique temp file in the same directory.
 func Save(path string, s State) error {
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	os.MkdirAll(filepath.Dir(path), 0o755)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = os.Remove(tmp)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	_ = os.Chmod(tmp, 0o644)
+	if err := os.Rename(tmp, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 // CleanDir trims surrounding whitespace and paired double quotes, and strips

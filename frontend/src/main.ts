@@ -11,6 +11,8 @@ import {
   type PaneRenamedPayload,
   type PaneRestartedPayload,
   type PermissionPolicy,
+  type UpdateProgress,
+  type UpdateStatus,
 } from './api'
 import { clearPaneInput } from './clear-input'
 import { handleWorktreeMenuKey, shouldRefreshGitOnStatusTransition, worktreeLabel } from './git-branch'
@@ -30,6 +32,8 @@ import { SnippetPalette } from './snippet-palette'
 import { Composer } from './composer'
 import { FileOpenSettings } from './file-open-settings'
 import { UsageModal } from './usage-modal'
+import { UpdateBanner, formatVersionLabel, type UpdateFlowState } from './update-banner'
+import { UpdateModal } from './update-modal'
 import { formatDropped } from './drop-paths'
 import { pasteClipboardToPane } from './clipboard-paste'
 import { FONT_DEFAULT } from './font'
@@ -45,6 +49,9 @@ let root: Node | null = null
 let focused: string | null = null
 let zoomed: string | null = null
 let palette: string[] = []
+let appVer = 'dev'
+let latestUpdate: UpdateStatus | null = null
+let updateFlow: UpdateFlowState = { kind: 'idle' }
 let dragging: string | null = null
 
 const history = new HistoryPanel(
@@ -108,6 +115,33 @@ const usageModal = new UsageModal(
   },
 )
 document.body.append(usageModal.el)
+
+const updateBanner = new UpdateBanner({
+  onOpenCenter: () => openUpdateModal(),
+  onDownload: () => downloadPendingUpdate(),
+  onApply: () => applyPendingUpdate(),
+})
+document.body.append(updateBanner.el)
+
+const updateModal = new UpdateModal({
+  onOpen: () => {
+    main.inert = true
+    updateBanner.sync(updateFlow, true)
+  },
+  onClose: () => {
+    main.inert = false
+    updateBanner.sync(updateFlow, false)
+    focusPane(focused)
+  },
+  onCheck: () => checkForUpdate(true),
+  onDownload: () => downloadPendingUpdate(),
+  onApply: () => applyPendingUpdate(),
+  onSkip: (ver) => skipUpdate(ver),
+  onOpenReleases: (url) => openReleasesPage(url),
+  onSaveProxy: (proxy) => saveUpdateProxy(proxy),
+  loadMeta: () => api.getUpdateMeta(),
+})
+document.body.append(updateModal.el)
 
 // ---------- rendering ----------
 
@@ -679,6 +713,7 @@ function showMenu(id: string, x: number, y: number) {
   item('恢复默认字号', 'Ctrl+Shift+0', () => v.setFontSize(FONT_DEFAULT))
   item('打开方式设置', 'Ctrl+Shift+,', () => openFileOpenSettings())
   item('查看用量 (/usage)', 'Ctrl+Shift+U', () => openUsageModal())
+  item(`版本与更新（${formatVersionLabel(appVer)}）`, '', () => openUpdateModal())
   const sw = document.createElement('div')
   sw.className = 'swatches'
   for (const c of palette) {
@@ -882,6 +917,7 @@ function onAction(a: Action) {
     if (a === 'usage') usageModal.hide()
     return
   }
+  if (updateModal.open) return
   switch (a) {
     case 'splitRight': return newPane('row', 'agy')
     case 'splitDown': return newPane('col', 'agy')
@@ -941,7 +977,9 @@ window.addEventListener(
             ? fileOpenSettings.el
             : usageModal.open
               ? usageModal.el
-              : null
+              : updateModal.open
+                ? updateModal.el
+                : null
     if (modal) {
       if (e.key === 'Escape') {
         if (e.isComposing) return // let Esc cancel IME composition first
@@ -951,7 +989,8 @@ window.addEventListener(
         else if (snippetPalette.open) snippetPalette.escape()
         else if (composer.open) composer.hide()
         else if (fileOpenSettings.open) fileOpenSettings.hide()
-        else usageModal.hide()
+        else if (usageModal.open) usageModal.hide()
+        else updateModal.hide()
         return
       }
       const inPicker = e.target instanceof globalThis.Node && modal.contains(e.target)
@@ -1025,8 +1064,120 @@ onEvent<{ id: string; message: string }>('pane:alert', ({ id, message }) => {
   if (v) v.alert(message)
   toast(message)
 })
+onEvent<UpdateStatus>('update:available', (st) => {
+  latestUpdate = st
+  setUpdateFlow(st.staged ? { kind: 'ready', status: st } : { kind: 'available', status: st })
+})
+onEvent<UpdateProgress>('update:progress', (p) => {
+  if (updateFlow.kind !== 'downloading' && updateFlow.kind !== 'available') return
+  setUpdateFlow({
+    kind: 'downloading',
+    status: updateFlow.status,
+    downloaded: p.downloaded,
+    total: p.total,
+  })
+})
+
+function setUpdateFlow(next: UpdateFlowState) {
+  updateFlow = next
+  updateBanner.sync(next, updateModal.open)
+  if (updateModal.open) updateModal.syncFlow(next)
+}
+
+function openUpdateModal() {
+  if (history.open) history.hide()
+  updateModal.show(updateFlow)
+}
+
+async function checkForUpdate(manual: boolean) {
+  if (manual) setUpdateFlow({ kind: 'checking' })
+  try {
+    const st = await api.checkUpdate(manual)
+    latestUpdate = st
+    if (st.available) {
+      setUpdateFlow(st.staged ? { kind: 'ready', status: st } : { kind: 'available', status: st })
+    } else {
+      setUpdateFlow({ kind: 'uptodate', status: st })
+      if (manual && !updateModal.open) {
+        toast(`当前已是最新版本（${formatVersionLabel(st.currentVersion)}）`, 'info')
+      }
+    }
+  } catch (err) {
+    if (manual) {
+      setUpdateFlow({
+        kind: 'error',
+        message: `检查更新失败：${errorText(err)}`,
+        releaseUrl: latestUpdate?.releaseUrl ?? 'https://github.com/Sun23568/super-agy-terminal/releases',
+      })
+    }
+  }
+}
+
+async function downloadPendingUpdate() {
+  if (!latestUpdate?.available) return
+  setUpdateFlow({ kind: 'downloading', status: latestUpdate, downloaded: 0, total: 0 })
+  try {
+    const st = await api.downloadUpdate()
+    latestUpdate = st
+    setUpdateFlow({ kind: 'ready', status: st })
+  } catch (err) {
+    const msg = errorText(err)
+    const readOnly = msg.includes('无写入权限')
+    setUpdateFlow({
+      kind: 'error',
+      message: `下载更新失败：${msg}`,
+      releaseUrl: latestUpdate.releaseUrl,
+      readOnlyDir: readOnly,
+      canRetryDownload: !readOnly,
+    })
+  }
+}
+
+async function applyPendingUpdate() {
+  try {
+    await api.applyUpdate()
+  } catch (err) {
+    setUpdateFlow({
+      kind: 'error',
+      message: `启动更新失败：${errorText(err)}`,
+      releaseUrl: latestUpdate?.releaseUrl ?? 'https://github.com/Sun23568/super-agy-terminal/releases',
+      canRetryDownload: true,
+    })
+  }
+}
+
+async function skipUpdate(ver: string) {
+  try {
+    await api.skipUpdateVersion(ver)
+    if (latestUpdate) {
+      latestUpdate = { ...latestUpdate, skipped: ver !== '' }
+      setUpdateFlow({ kind: 'available', status: latestUpdate })
+    }
+    if (ver) {
+      updateBanner.hide()
+      toast(`已跳过版本 ${formatVersionLabel(ver)}`, 'info')
+    } else {
+      toast('已恢复该版本提醒', 'info')
+    }
+  } catch (err) {
+    toast(`更新跳过设置失败：${errorText(err)}`)
+  }
+}
+
+async function saveUpdateProxy(proxy: string) {
+  await api.setUpdateProxy(proxy)
+}
+
+async function openReleasesPage(url: string) {
+  try {
+    await api.openExternalUrl(url)
+  } catch (err) {
+    toast(`无法打开下载页：${errorText(err)}`)
+  }
+}
 
 bindKeys(onAction)
 api.palette().then((p) => (palette = p))
+api.appVersion().then((v) => (appVer = v)).catch(() => {})
 render()
 newPane('row', 'agy', '')

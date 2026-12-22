@@ -26,6 +26,7 @@ import (
 	"superter/internal/psguard"
 	"superter/internal/shim"
 	"superter/internal/state"
+	"superter/internal/updater"
 	"superter/internal/usage"
 )
 
@@ -128,6 +129,19 @@ type App struct {
 	titleWorkDir string
 	titleSched   *autotitle.Scheduler
 	runTitleFn   func(ctx context.Context, prompt string) ([]byte, error)
+
+	updateMu            sync.Mutex
+	updateClient        *updater.Client
+	updateCheck         *updater.CheckResult
+	updateStaged        string
+	updateDownloading   bool
+	updateLastNotified  string
+	updateCheckDelay    time.Duration
+	updateCheckInterval time.Duration
+	selfExeFn           func() (string, error)
+	quitFn              func()
+	prepareHlpFn        func(src, dst string) (string, error)
+	launchHlpFn         func(hlp, dst, staged string, pid int) error
 }
 
 type RestoreResult struct {
@@ -205,7 +219,8 @@ func (a *App) startup(ctx context.Context) {
 		_ = clipimg.Cleanup(dir, a.now(), clipimg.DefaultMaxAge, clipimg.DefaultMaxFiles)
 	}(a.clipDir)
 	a.statePath = filepath.Join(dataDir, "state.json")
-	a.st = state.Load(a.statePath)
+	loadedState, stateErr := state.LoadWithErr(a.statePath)
+	a.st = loadedState
 
 	var corrupt error
 	h, err := history.Open(filepath.Join(dataDir, "history.json"))
@@ -264,17 +279,24 @@ func (a *App) startup(ctx context.Context) {
 		if corrupt != nil {
 			a.alert("", "历史文件损坏，已备份："+corrupt.Error())
 		}
+		if stateErr != nil {
+			a.alert("", "配置文件异常，已按默认加载："+stateErr.Error())
+		}
 		if a.startErr != nil {
 			a.alert("", a.startErr.Error())
 		}
 		if permHookWarn != "" {
 			a.alert("", permHookWarn)
 		}
+		if updErr := a.consumeUpdateErrLog(); updErr != "" {
+			a.alert("", "上次自动更新未完成："+updErr)
+		}
 	}()
 	go a.guard()
 	go a.pollGit()
 	a.initAutoTitle()
 	go a.titleSched.Run(a.ctx, autoTitlePollInterval)
+	a.startBackgroundUpdateCheck()
 }
 
 func (a *App) initAutoTitle() {

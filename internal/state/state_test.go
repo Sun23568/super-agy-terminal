@@ -1,9 +1,11 @@
 package state
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -33,6 +35,48 @@ func TestRoundTrip(t *testing.T) {
 	legacy := Load(legacyPath)
 	if legacy.LastDir != `D:\legacy\repo` || len(legacy.RecentDirs) != 0 || legacy.SeededFromHistory {
 		t.Fatalf("legacy Load() = %#v", legacy)
+	}
+}
+
+func TestLoadWithErrBacksUpCorruptFileAndSaveUsesUniqueTemp(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(p, []byte("{corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := LoadWithErr(p)
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("LoadWithErr() err = %v, want ErrCorrupt", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundBackup := false
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "state.json.bad-") {
+			foundBackup = true
+		}
+	}
+	if !foundBackup {
+		t.Fatal("expected corrupt state.json.bad-* backup")
+	}
+
+	if err := Save(p, State{LastDir: `D:\ok`, UpdateProxy: "http://127.0.0.1:7897", SkippedVersion: "0.2.0"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadWithErr(p)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if got.UpdateProxy != "http://127.0.0.1:7897" || got.SkippedVersion != "0.2.0" {
+		t.Fatalf("unexpected update fields: %#v", got)
+	}
+	entries, _ = os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp") {
+			t.Fatalf("unexpected leftover temp file: %s", e.Name())
+		}
 	}
 }
 

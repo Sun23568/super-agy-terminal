@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Validate tag and signing secrets
+        env:
+          KEY_ID: ${{ vars.SUPERTER_UPDATE_KEY_ID }}
+          PRIV_KEY: ${{ secrets.SUPERTER_UPDATE_PRIVATE_KEY }}
+          PUB_KEY: ${{ vars.SUPERTER_UPDATE_PUBLIC_KEY }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "VERSION=${VERSION}" >> "${GITHUB_ENV}"
+          if [ -z "${KEY_ID}" ] || [ -z "${PRIV_KEY}" ] || [ -z "${PUB_KEY}" ]; then
+            echo "::error::Missing SUPERTER_UPDATE_KEY_ID / SUPERTER_UPDATE_PUBLIC_KEY variables or SUPERTER_UPDATE_PRIVATE_KEY secret."
+            exit 1
+          fi
+          node -e '
+            const fs = require("fs");
+            const cfg = JSON.parse(fs.readFileSync("wails.json", "utf8"));
+            cfg.info = cfg.info || {};
+            cfg.info.productVersion = process.env.VERSION;
+            fs.writeFileSync("wails.json", JSON.stringify(cfg, null, 2) + "\n");
+          '
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1
+
+      - name: Frontend install, test, and build
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend test
+          npm --prefix frontend run build
+
+      - name: Go test and Windows compile check
+        run: |
+          go test ./...
+          GOOS=windows GOARCH=amd64 go test -c -o /tmp/superter-win-test.exe .
+          rm -f /tmp/superter-win-test.exe
+
+      - name: Zero-PowerShell audit
+        run: bash scripts/check-no-powershell.sh
+
+      - name: Build Windows executable
+        env:
+          SUPERTER_VERSION: ${{ env.VERSION }}
+          SUPERTER_UPDATE_KEY_ID: ${{ vars.SUPERTER_UPDATE_KEY_ID }}
+          SUPERTER_UPDATE_PUBLIC_KEY: ${{ vars.SUPERTER_UPDATE_PUBLIC_KEY }}
+        run: bash scripts/build.sh
+
+      - name: Sign and verify release manifest
+        env:
+          SUPERTER_UPDATE_KEY_ID: ${{ vars.SUPERTER_UPDATE_KEY_ID }}
+          SUPERTER_UPDATE_PRIVATE_KEY: ${{ secrets.SUPERTER_UPDATE_PRIVATE_KEY }}
+          SUPERTER_UPDATE_PUBLIC_KEY: ${{ vars.SUPERTER_UPDATE_PUBLIC_KEY }}
+        run: |
+          DL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/superTer.exe"
+          go run ./cmd/release-sign sign \
+            --version "${VERSION}" \
+            --file build/bin/superTer.exe \
+            --url "${DL_URL}" \
+            --notes "superTer ${GITHUB_REF_NAME}" \
+            --out-dir build/release
+          go run ./cmd/release-sign verify \
+            --manifest build/release/manifest.json \
+            --sig build/release/manifest.json.sig \
+            --key-id "${SUPERTER_UPDATE_KEY_ID}" \
+            --pub "${SUPERTER_UPDATE_PUBLIC_KEY}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build/bin/superTer.exe
+            build/release/manifest.json
+            build/release/manifest.json.sig
+          generate_release_notes: true

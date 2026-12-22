@@ -53,6 +53,30 @@ export type UsageReport = {
   rawText: string
   fetchedAt: string
 }
+export type UpdateStatus = {
+  currentVersion: string
+  latestVersion: string
+  available: boolean
+  skipped: boolean
+  staged: boolean
+  notes: string
+  releaseUrl: string
+  readOnlyDir?: boolean
+}
+export type UpdateProgress = {
+  downloaded: number
+  total: number
+}
+export type UpdateMeta = {
+  version: string
+  commit: string
+  buildTime: string
+  keyConfigured: boolean
+  keyIds: string[]
+  proxy: string
+  skippedVersion: string
+  releasesUrl: string
+}
 
 declare global {
   interface Window {
@@ -101,6 +125,14 @@ export const api = {
   saveClipboardImage: (mimeType: string, dataBase64: string): Promise<SavedClipboardImage> =>
     app().SaveClipboardImage(mimeType, dataBase64),
   getUsage: (): Promise<UsageReport> => app().GetUsage(),
+  appVersion: (): Promise<string> => app().AppVersion(),
+  getUpdateMeta: (): Promise<UpdateMeta> => app().GetUpdateMeta(),
+  checkUpdate: (manual: boolean): Promise<UpdateStatus> => app().CheckUpdate(manual),
+  downloadUpdate: (): Promise<UpdateStatus> => app().DownloadUpdate(),
+  applyUpdate: (): Promise<void> => app().ApplyUpdate(),
+  skipUpdateVersion: (ver: string): Promise<void> => app().SkipUpdateVersion(ver),
+  getUpdateProxy: (): Promise<string> => app().GetUpdateProxy(),
+  setUpdateProxy: (proxy: string): Promise<void> => app().SetUpdateProxy(proxy),
 }
 
 export function onEvent<T>(name: string, cb: (payload: T) => void) {

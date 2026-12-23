@@ -27,9 +27,12 @@ func TestGetUpdateMetaReflectsStateAndKeys(t *testing.T) {
 	close(a.ready)
 
 	oldID, oldPub := updater.DefaultKeyID, updater.DefaultPublicKey
+	oldTrusted := updater.TrustedPublicKeys
 	updater.DefaultKeyID, updater.DefaultPublicKey = "", ""
+	updater.TrustedPublicKeys = map[string]string{}
 	defer func() {
 		updater.DefaultKeyID, updater.DefaultPublicKey = oldID, oldPub
+		updater.TrustedPublicKeys = oldTrusted
 	}()
 
 	meta := a.GetUpdateMeta()

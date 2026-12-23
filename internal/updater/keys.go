@@ -18,7 +18,9 @@ var (
 // TrustedPublicKeys maps keyId -> Ed25519 public key (base64 standard encoding)
 // for key rotation. Keep private keys exclusively in GitHub Actions Secrets or
 // offline storage.
-var TrustedPublicKeys = map[string]string{}
+var TrustedPublicKeys = map[string]string{
+	"k-20261223": "6oS+HCXRzeP32LAOFUhrjjTQicRC3Zu3THQj/lyR84o=",
+}
 
 // ErrNoTrustedKeys indicates no Ed25519 public key is compiled into this build.
 var ErrNoTrustedKeys = errors.New("未配置更新验签公钥，已拒绝自动更新")

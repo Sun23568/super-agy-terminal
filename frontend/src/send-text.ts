@@ -1,5 +1,5 @@
-import type { Mode } from './api'
-import { formatAgyImagePath } from './clipboard-paste'
+import type { Mode, TerminalMode } from './api'
+import { formatAgyImagePath, formatClipboardImageForMode } from './clipboard-paste'
 import { formatPlainComposerPayload } from './composer-model'
 
 export const SUBMIT_DELAY = 50
@@ -53,6 +53,7 @@ export async function sendPaneComposerMessage(
   mode: Mode,
   text: string,
   attachments: ComposerImagePath[],
+  terminal: TerminalMode = 'wsl',
 ): Promise<boolean> {
   if (attachments.length === 0) {
     return sendPaneText(views, writePane, id, text, true)
@@ -62,6 +63,7 @@ export async function sendPaneComposerMessage(
     const payload = formatPlainComposerPayload(
       text,
       attachments.map((a) => a.winPath),
+      terminal,
     )
     return sendPaneText(views, writePane, id, payload, true)
   }
@@ -69,7 +71,15 @@ export async function sendPaneComposerMessage(
   for (let i = 0; i < attachments.length; i++) {
     const target = views.get(id)
     if (!target) return false
-    target.term.paste(formatAgyImagePath(attachments[i].wslPath))
+    const formatted =
+      terminal === 'wsl'
+        ? formatAgyImagePath(attachments[i].wslPath)
+        : formatClipboardImageForMode(
+            { winPath: attachments[i].winPath, wslPath: attachments[i].wslPath, size: 0 },
+            'agy',
+            terminal,
+          )
+    target.term.paste(formatted)
     const hasMore = i < attachments.length - 1 || text.length > 0
     if (hasMore) {
       await new Promise<void>((r) => setTimeout(r, IMAGE_PASTE_GAP))

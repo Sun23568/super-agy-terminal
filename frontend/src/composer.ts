@@ -9,6 +9,7 @@ import {
 } from './composer-model'
 import { titleFromText } from './snippet-model'
 import { trapTab } from './snippet-palette'
+import { loadDraft, saveDraft } from './workspace'
 
 function basenameOf(p: string): string {
   const parts = p.split(/[\\/]/)
@@ -25,6 +26,8 @@ export class Composer {
   private saveBtn: HTMLButtonElement
   private sendBtn: HTMLButtonElement
   private drafts = new Map<string, ComposerDraft>()
+  private draftKeys = new Map<string, string>()
+  private draftTimer = 0
   private attachments: ComposerAttachment[] = []
   private attSeq = 0
   private draftSeq = 0
@@ -72,6 +75,10 @@ export class Composer {
     this.input.className = 'composer-input'
     this.input.placeholder = '输入多行内容，支持粘贴图片，Ctrl+Enter 发送，Ctrl+Shift+Backspace 清空，Esc 关闭（草稿会保留）'
     this.input.spellcheck = false
+    this.input.addEventListener('input', () => {
+      clearTimeout(this.draftTimer)
+      this.draftTimer = window.setTimeout(() => this.flushDraft(), 350)
+    })
     this.input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey && !e.isComposing) {
         e.preventDefault()
@@ -125,6 +132,54 @@ export class Composer {
     this.open ? this.hide() : this.show(paneId)
   }
 
+  bindDraft(id: string, key: string) {
+    const prev = this.draftKeys.get(id)
+    if (prev === key) return
+    // The first conversation ID can arrive while the user is typing the next message.
+    if (this.paneId === id && prev?.startsWith('pane:')) {
+      this.draftKeys.set(id, key)
+      if (this.flushDraft()) saveDraft(prev, null)
+      return
+    }
+    if (this.paneId === id) this.hide()
+    const current = this.drafts.get(id)
+    this.draftKeys.set(id, key)
+    if (prev?.startsWith('pane:') && current) {
+      if (saveDraft(key, current)) saveDraft(prev, null)
+      return
+    }
+    if (current) this.revokeAttachments(current.attachments)
+    this.drafts.delete(id)
+    const draft = loadDraft(key)
+    if (!draft) return
+    for (const a of draft.attachments) a.id = `att-${++this.attSeq}`
+    this.drafts.set(id, draft)
+  }
+
+  draftKey(id: string): string {
+    return this.draftKeys.get(id) ?? 'pane:' + id
+  }
+
+  hasDraft(id: string): boolean {
+    if (this.paneId === id) return !!this.input.value || !!this.attachments.length
+    return this.drafts.has(id)
+  }
+
+  flushDraft(): boolean {
+    clearTimeout(this.draftTimer)
+    if (!this.paneId) return true
+    const id = this.paneId
+    if (this.hasDraft(id)) this.drafts.set(id, { text: this.input.value, attachments: [...this.attachments] })
+    else this.drafts.delete(id)
+    return this.persist(id)
+  }
+
+  private persist(id: string): boolean {
+    const ok = saveDraft(this.draftKey(id), this.drafts.get(id) ?? null)
+    if (!ok) this.opts.toast('草稿保存失败，请在关闭前复制内容')
+    return ok
+  }
+
   show(paneId: string) {
     if (this.open) return
     this.paneId = paneId
@@ -143,14 +198,7 @@ export class Composer {
   /** Closes the box and keeps the current text and attachments as the pane's draft. */
   hide() {
     if (!this.open || this.sending) return
-    if (this.paneId) {
-      const text = this.input.value
-      if (text || this.attachments.length > 0) {
-        this.drafts.set(this.paneId, { text, attachments: [...this.attachments] })
-      } else {
-        this.drafts.delete(this.paneId)
-      }
-    }
+    this.flushDraft()
     this.attachments = []
     this.renderAttachments()
     this.close()
@@ -164,12 +212,14 @@ export class Composer {
     this.attachments = []
     this.renderAttachments()
     this.input.value = ''
-    if (this.paneId) this.drafts.delete(this.paneId)
+    this.flushDraft()
     this.input.focus()
   }
 
-  /** Pane exited: drop its draft, revoke preview URLs, and close the box if it targets that pane. */
+  /** Keep the durable draft when detaching its live preview URLs. */
   paneClosed(paneId: string) {
+    if (this.paneId === paneId) this.flushDraft()
+    this.draftKeys.delete(paneId)
     if (this.activeSendPaneId === paneId) {
       this.sendSeq++
       this.activeSendPaneId = null
@@ -182,7 +232,6 @@ export class Composer {
     }
     if (this.open && this.paneId === paneId) {
       this.draftSeq++
-      this.revokeAttachments(this.attachments)
       this.attachments = []
       this.renderAttachments()
       this.input.value = ''
@@ -228,7 +277,8 @@ export class Composer {
 
       const thumb = document.createElement('img')
       thumb.className = 'composer-thumb'
-      thumb.src = att.previewUrl
+      if (att.previewUrl) thumb.src = att.previewUrl
+      else thumb.classList.add('hidden')
       thumb.alt = att.name
 
       const label = document.createElement('span')
@@ -258,6 +308,7 @@ export class Composer {
     const [removed] = this.attachments.splice(idx, 1)
     if (removed.previewUrl) URL.revokeObjectURL(removed.previewUrl)
     this.renderAttachments()
+    this.flushDraft()
     if (this.open) this.input.focus()
   }
 
@@ -303,6 +354,7 @@ export class Composer {
     }
     this.attachments.push(att)
     this.renderAttachments()
+    this.flushDraft()
   }
 
   private setSendingState(sending: boolean) {
@@ -354,6 +406,8 @@ export class Composer {
     }
     this.revokeAttachments(attachments)
     this.drafts.delete(id)
+    clearTimeout(this.draftTimer)
+    this.persist(id)
     if (this.open && this.paneId === id) {
       this.attachments = []
       this.renderAttachments()

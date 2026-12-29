@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,11 +16,11 @@ import (
 	"superter/internal/history"
 	"superter/internal/naming"
 	"superter/internal/palette"
-	"superter/internal/paths"
 	"superter/internal/perm"
 	"superter/internal/pty"
 	"superter/internal/shim"
 	"superter/internal/state"
+	"superter/internal/terminal"
 )
 
 type Mode string
@@ -52,8 +53,19 @@ const MaxAutoTitleTurns = 3
 type AutoTitleCandidate struct {
 	PaneID         string
 	ConvID         string
+	Terminal       string
 	AutoTitleCount int
 	NameSource     NameSource
+}
+
+// TrackedPane describes a running pane's PID and terminal-mode guard/liveness configuration.
+type TrackedPane struct {
+	PaneID          string
+	PID             uint32
+	Terminal        terminal.Kind
+	Mode            string
+	GuardPowerShell bool
+	AgyProcessNames []string
 }
 
 var (
@@ -71,6 +83,7 @@ type Info struct {
 	Dir              string `json:"dir"`
 	ConvID           string `json:"convId"`
 	Mode             string `json:"mode"`
+	Terminal         string `json:"terminal"`
 	PermissionPolicy string `json:"permissionPolicy,omitempty"`
 }
 
@@ -94,6 +107,8 @@ type Deps struct {
 	History      *history.Store
 	Events       Events
 	Now          func() time.Time
+	Backends     *terminal.Registry
+	HasProcess   func(pid uint32, exeNames []string) (alive bool, ok bool)
 	KillInWSL    func(logPathWSL string) error
 	HasWSL       func(pid uint32) (alive bool, ok bool)
 	Follow       func(ctx context.Context, path string, onChange func(string))
@@ -108,6 +123,7 @@ type Deps struct {
 
 type pane struct {
 	info           Info
+	backend        terminal.Backend
 	mode           Mode
 	key            string // history key carried over from a restored record without conversation
 	createdAt      time.Time
@@ -141,7 +157,30 @@ func New(d Deps) *Manager {
 	if d.Now == nil {
 		d.Now = time.Now
 	}
+	if d.Backends == nil {
+		d.Backends = terminal.NewRegistry(
+			terminal.KindWSL,
+			terminal.NewWSL(terminal.WSLConfig{
+				CmdExe:       d.CmdExe,
+				ShimDir:      d.ShimDir,
+				LogDirWSL:    d.LogDirWSL,
+				HistoryJSONL: d.HistoryJSONL,
+				KillInWSL:    d.KillInWSL,
+			}),
+		)
+	}
 	return &Manager{d: d, panes: map[string]*pane{}, conv: map[string]string{}}
+}
+
+func toLaunchMode(m Mode) terminal.LaunchMode {
+	switch m {
+	case ModeAgy:
+		return terminal.LaunchAgy
+	case ModeResume:
+		return terminal.LaunchResume
+	default:
+		return terminal.LaunchPlain
+	}
 }
 
 func newID() string {
@@ -151,8 +190,16 @@ func newID() string {
 }
 
 func (m *Manager) Create(dir string, mode Mode, cols, rows int) (Info, error) {
+	return m.CreateWithTerminal(dir, mode, "", cols, rows)
+}
+
+func (m *Manager) CreateWithTerminal(dir string, mode Mode, termKind terminal.Kind, cols, rows int) (Info, error) {
 	if mode != ModePlain {
 		mode = ModeAgy
+	}
+	backend, err := m.d.Backends.Resolve(termKind)
+	if err != nil {
+		return Info{}, err
 	}
 	m.startMu.Lock()
 	defer m.startMu.Unlock()
@@ -163,8 +210,13 @@ func (m *Manager) Create(dir string, mode Mode, cols, rows int) (Info, error) {
 		colors = append(colors, p.info.Color)
 	}
 	m.mu.Unlock()
-	info := Info{Name: naming.DefaultName(dir, names), Color: palette.NextColor(colors), Dir: dir}
-	return m.start(info, mode, "", NameSourceDefault, 0, cols, rows)
+	info := Info{
+		Name:     naming.DefaultName(dir, names),
+		Color:    palette.NextColor(colors),
+		Dir:      dir,
+		Terminal: string(backend.Kind()),
+	}
+	return m.start(backend, info, mode, "", NameSourceDefault, 0, cols, rows)
 }
 
 func (m *Manager) Restore(key string, cols, rows int) (Info, bool, error) {
@@ -180,6 +232,7 @@ func (m *Manager) Restore(key string, cols, rows int) (Info, bool, error) {
 	var openPID uint32
 	var openState AgyState
 	var openMode string
+	var openBackend terminal.Backend
 	var openInfo Info
 	if rec.ConvID != "" {
 		if id, open := m.conv[rec.ConvID]; open {
@@ -188,6 +241,7 @@ func (m *Manager) Restore(key string, cols, rows int) (Info, bool, error) {
 			openInfo = openPane.info
 			openState = openPane.agyState
 			openMode = openPane.info.Mode
+			openBackend = openPane.backend
 			if openPane.sess != nil {
 				openPID = uint32(openPane.sess.PID())
 			}
@@ -196,7 +250,7 @@ func (m *Manager) Restore(key string, cols, rows int) (Info, bool, error) {
 	_, paneAlive := m.panes[rec.PaneID]
 	m.mu.Unlock()
 	if openPane != nil {
-		if openMode == string(ModeAgy) && !m.isAgyAliveNow(openID, openPID, openState) {
+		if openMode == string(ModeAgy) && !m.isAgyAliveNow(openBackend, openID, openPID, openState) {
 			resumed, err := m.restartLocked(openID, "", true, cols, rows, "resume")
 			if err != nil {
 				return Info{}, true, err
@@ -205,11 +259,28 @@ func (m *Manager) Restore(key string, cols, rows int) (Info, bool, error) {
 		}
 		return openInfo, true, nil
 	}
-	// The pane that last ran this conversation may have left an agy behind; never touch a live pane.
-	if rec.PaneID != "" && !paneAlive && m.d.KillInWSL != nil {
-		m.d.KillInWSL(shim.LogPathWSL(m.d.LogDirWSL, rec.PaneID))
+
+	// Legacy records without a Terminal field belong to the original WSL mode.
+	termKind := terminal.NormalizeKind(rec.Terminal)
+	if termKind == "" {
+		termKind = terminal.KindWSL
 	}
-	info := Info{Name: rec.Name, Color: rec.Color, Dir: rec.Dir, ConvID: rec.ConvID}
+	backend, err := m.d.Backends.Resolve(termKind)
+	if err != nil {
+		return Info{}, false, err
+	}
+
+	// The pane that last ran this conversation may have left an agy behind; never touch a live pane.
+	if rec.PaneID != "" && !paneAlive {
+		_ = backend.CleanupPane(m.d.DataDir, rec.PaneID, 0)
+	}
+	info := Info{
+		Name:     rec.Name,
+		Color:    rec.Color,
+		Dir:      rec.Dir,
+		ConvID:   rec.ConvID,
+		Terminal: string(backend.Kind()),
+	}
 	if info.Color == "" {
 		info.Color = palette.Colors[0]
 	}
@@ -218,7 +289,7 @@ func (m *Manager) Restore(key string, cols, rows int) (Info, bool, error) {
 		mode, carry = ModePlain, rec.Key
 	}
 	nameSource, autoTitleCount := resolveHistoryNaming(rec)
-	got, err := m.start(info, mode, carry, nameSource, autoTitleCount, cols, rows)
+	got, err := m.start(backend, info, mode, carry, nameSource, autoTitleCount, cols, rows)
 	if err == nil && mode == ModeResume && strings.TrimSpace(got.ConvID) != "" {
 		m.persistMu.Lock()
 		m.mu.Lock()
@@ -236,49 +307,50 @@ func (m *Manager) Restore(key string, cols, rows int) (Info, bool, error) {
 	return got, false, err
 }
 
-func (m *Manager) buildCmd(mode Mode, convID string, policy perm.Policy) string {
-	cmd := m.d.CmdExe
-	switch mode {
-	case ModeAgy:
-		cmd += " /k agy"
-		if policy == perm.PolicyAllowAll {
-			cmd += " --dangerously-skip-permissions"
-		}
-	case ModeResume:
-		cmd += " /k agy -r " + convID
-		if policy == perm.PolicyAllowAll {
-			cmd += " --dangerously-skip-permissions"
-		}
-	}
-	return cmd
-}
-
-func (m *Manager) start(info Info, mode Mode, carryKey string, nameSource NameSource, autoTitleCount int, cols, rows int) (Info, error) {
+func (m *Manager) start(backend terminal.Backend, info Info, mode Mode, carryKey string, nameSource NameSource, autoTitleCount int, cols, rows int) (Info, error) {
 	info.ID = newID()
+	info.Terminal = string(backend.Kind())
 	agyState := AgyStateNone
 	if mode == ModeAgy || mode == ModeResume {
 		info.Mode = string(ModeAgy)
-		info.PermissionPolicy = string(perm.PolicyAuto)
 		agyState = AgyStateStarting
-		_ = perm.WritePanePolicy(m.d.DataDir, info.ID, perm.PolicyAuto)
 	} else {
 		info.Mode = string(ModePlain)
-		info.PermissionPolicy = ""
-		perm.RemovePanePolicy(m.d.DataDir, info.ID)
 	}
 	if nameSource == "" {
 		nameSource = NameSourceDefault
 	}
-	os.Remove(shim.StatePathWin(m.d.DataDir, info.ID))
-	startPolicy, _ := perm.Normalize(info.PermissionPolicy)
-	cmd := m.buildCmd(mode, info.ConvID, startPolicy)
-	sess, err := m.d.Start(pty.Options{CmdLine: cmd, Dir: info.Dir, Env: m.env(info.ID), Cols: cols, Rows: rows})
+	statePath := backend.StatePathLocal(m.d.DataDir, info.ID)
+	logPath := backend.LogPathLocal(m.d.DataDir, info.ID)
+	if dir := filepath.Dir(statePath); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o755)
+	}
+	os.Remove(statePath)
+	spec, err := backend.BuildLaunch(terminal.LaunchRequest{
+		PaneID:  info.ID,
+		Mode:    toLaunchMode(mode),
+		Dir:     info.Dir,
+		ConvID:  info.ConvID,
+		DataDir: m.d.DataDir,
+		BaseEnv: m.launchEnv(backend),
+	})
 	if err != nil {
+		return Info{}, err
+	}
+	// Only the WSL backend runs the PreToolUse permission hook.
+	if info.Mode == string(ModeAgy) && backend.Kind() == terminal.KindWSL {
+		info.PermissionPolicy = string(perm.PolicyAuto)
+		_ = perm.WritePanePolicy(m.d.DataDir, info.ID, perm.PolicyAuto)
+	}
+	sess, err := m.d.Start(pty.Options{CmdLine: spec.CmdLine, Dir: spec.Dir, Env: spec.Env, Cols: cols, Rows: rows})
+	if err != nil {
+		perm.RemovePanePolicy(m.d.DataDir, info.ID)
 		return Info{}, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &pane{
 		info:           info,
+		backend:        backend,
 		mode:           mode,
 		key:            carryKey,
 		createdAt:      m.d.Now(),
@@ -300,7 +372,7 @@ func (m *Manager) start(info Info, mode Mode, carryKey string, nameSource NameSo
 
 	go func() {
 		defer close(p.followDone)
-		m.d.Follow(ctx, shim.LogPathWin(m.d.DataDir, info.ID), func(id string) { m.onConv(p, id) })
+		m.d.Follow(ctx, logPath, func(id string) { m.onConv(p, id) })
 	}()
 	m.attachSessionIO(p, sess, 1)
 	return info, nil
@@ -335,34 +407,24 @@ func (m *Manager) attachSessionIO(p *pane, sess pty.Session, gen uint64) {
 	}()
 }
 
-func (m *Manager) env(id string) []string {
-	out := make([]string, 0, len(m.d.BaseEnv)+5)
-	seenPath := false
+func (m *Manager) launchEnv(backend terminal.Backend) []string {
+	if backend.Kind() != terminal.KindWSL {
+		return m.d.BaseEnv
+	}
+	out := make([]string, 0, len(m.d.BaseEnv)+2)
 	existingWSLENV := ""
 	for _, kv := range m.d.BaseEnv {
-		i := strings.IndexByte(kv, '=')
-		if i > 0 && strings.EqualFold(kv[:i], "PATH") {
-			kv = kv[:i+1] + m.d.ShimDir + ";" + kv[i+1:]
-			seenPath = true
-		}
-		if i > 0 && strings.EqualFold(kv[:i], "WSLENV") {
-			existingWSLENV = kv[i+1:]
+		key, value, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(key, "WSLENV") {
+			existingWSLENV = value
 			continue
 		}
-		if i > 0 && (strings.EqualFold(kv[:i], "SUPERTER_PANE_ID") ||
-			strings.EqualFold(kv[:i], "SUPERTER_STATE_FILE") ||
-			strings.EqualFold(kv[:i], "SUPERTER_PERM_DIR")) {
-			continue
+		if !strings.EqualFold(key, "SUPERTER_PERM_DIR") {
+			out = append(out, kv)
 		}
-		out = append(out, kv)
-	}
-	if !seenPath {
-		out = append(out, "PATH="+m.d.ShimDir)
 	}
 	wslEnv := perm.MergeWSLENV(existingWSLENV, "SUPERTER_PANE_ID", "SUPERTER_PERM_DIR")
 	return append(out,
-		"SUPERTER_PANE_ID="+id,
-		"SUPERTER_STATE_FILE="+shim.StatePathWin(m.d.DataDir, id),
 		"SUPERTER_PERM_DIR="+m.d.LogDirWSL,
 		"WSLENV="+wslEnv,
 	)
@@ -469,7 +531,7 @@ func (m *Manager) record(p *pane, key, convID string) history.Record {
 	return history.Record{
 		Key: key, ConvID: convID, Name: p.info.Name,
 		NameSource: string(p.nameSource), AutoTitleCount: p.autoTitleCount,
-		Color: p.info.Color, Dir: p.info.Dir,
+		Color: p.info.Color, Dir: p.info.Dir, Terminal: p.info.Terminal,
 		PaneID: p.info.ID, CreatedAt: p.createdAt, ClosedAt: m.d.Now(),
 	}
 }
@@ -573,6 +635,7 @@ func (m *Manager) AutoTitleCandidates() []AutoTitleCandidate {
 		out = append(out, AutoTitleCandidate{
 			PaneID:         p.info.ID,
 			ConvID:         convID,
+			Terminal:       p.info.Terminal,
 			AutoTitleCount: p.autoTitleCount,
 			NameSource:     p.nameSource,
 		})
@@ -661,6 +724,10 @@ func (m *Manager) SetPermissionPolicy(id, rawPolicy string, cols, rows int) (Per
 	if p.info.Mode != string(ModeAgy) {
 		m.mu.Unlock()
 		return PermissionPolicyResult{}, ErrNotAgyPane
+	}
+	if p.info.PermissionPolicy == "" {
+		m.mu.Unlock()
+		return PermissionPolicyResult{}, errors.New("权限标准仅适用于 WSL 的 agy 窗格")
 	}
 	prev, prevErr := perm.Normalize(p.info.PermissionPolicy)
 	if prevErr != nil {
@@ -769,16 +836,17 @@ func (m *Manager) Resume(id string, cols, rows int, force bool) (Info, error) {
 		pid = uint32(p.sess.PID())
 	}
 	cachedState := p.agyState
+	pBackend := p.backend
 	m.mu.Unlock()
 
-	if !force && m.isAgyAliveNow(id, pid, cachedState) {
+	if !force && m.isAgyAliveNow(pBackend, id, pid, cachedState) {
 		return Info{}, ErrAgyRunning
 	}
 	return m.restartLocked(id, "", true, cols, rows, "resume")
 }
 
-// UpdateAgyLiveness reconciles shim state files and Windows wsl.exe process presence for all open agy panes.
-func (m *Manager) UpdateAgyLiveness(hasWSLByPID map[uint32]bool, snapshotOK bool) {
+// UpdateAgyLiveness reconciles per-pane state files and process presence for all open agy panes.
+func (m *Manager) UpdateAgyLiveness(hasAgyByPID map[uint32]bool, snapshotOK bool) {
 	type stateChange struct {
 		id    string
 		state AgyState
@@ -791,12 +859,16 @@ func (m *Manager) UpdateAgyLiveness(hasWSLByPID map[uint32]bool, snapshotOK bool
 		if p == nil || p.closing || p.restarting || p.sess == nil || p.info.Mode != string(ModeAgy) {
 			continue
 		}
-		marker := shim.ReadState(shim.StatePathWin(m.d.DataDir, id))
-		hasWSL := snapshotOK && hasWSLByPID[uint32(p.sess.PID())]
+		statePath := shim.StatePathWin(m.d.DataDir, id)
+		if p.backend != nil {
+			statePath = p.backend.StatePathLocal(m.d.DataDir, id)
+		}
+		marker := shim.ReadState(statePath)
+		hasAgy := snapshotOK && hasAgyByPID[uint32(p.sess.PID())]
 
 		next := p.agyState
 		switch {
-		case hasWSL:
+		case hasAgy:
 			p.missedProcs = 0
 			next = AgyStateRunning
 		case marker == "exited":
@@ -837,19 +909,29 @@ func (m *Manager) UpdateAgyLiveness(hasWSLByPID map[uint32]bool, snapshotOK bool
 	}
 }
 
-func (m *Manager) isAgyAliveNow(id string, pid uint32, cachedState AgyState) bool {
-	if m.d.HasWSL != nil && pid > 0 {
-		if alive, ok := m.d.HasWSL(pid); ok {
-			return alive
+func (m *Manager) isAgyAliveNow(backend terminal.Backend, id string, pid uint32, cachedState AgyState) bool {
+	if pid > 0 {
+		if m.d.HasProcess != nil && backend != nil {
+			if alive, ok := m.d.HasProcess(pid, backend.AgyProcessNames()); ok {
+				return alive
+			}
+		} else if m.d.HasWSL != nil && (backend == nil || backend.Kind() == terminal.KindWSL) {
+			if alive, ok := m.d.HasWSL(pid); ok {
+				return alive
+			}
 		}
 	}
-	if shim.ReadState(shim.StatePathWin(m.d.DataDir, id)) == "exited" {
+	statePath := shim.StatePathWin(m.d.DataDir, id)
+	if backend != nil {
+		statePath = backend.StatePathLocal(m.d.DataDir, id)
+	}
+	if shim.ReadState(statePath) == "exited" {
 		return false
 	}
 	return cachedState != AgyStateExited
 }
 
-// restartLocked replaces a pane's ConPTY in-place. Caller must hold m.startMu.
+// restartLocked replaces a pane's PTY in-place while preserving its terminal backend. Caller must hold m.startMu.
 func (m *Manager) restartLocked(id, newDir string, carryConv bool, cols, rows int, reason string) (Info, error) {
 	m.mu.Lock()
 	p, ok := m.panes[id]
@@ -869,6 +951,7 @@ func (m *Manager) restartLocked(id, newDir string, carryConv bool, cols, rows in
 	oldConvID := strings.TrimSpace(p.info.ConvID)
 	oldState := p.agyState
 	paneMode := p.info.Mode
+	pBackend := p.backend
 	nameSource := p.nameSource
 	curName := p.info.Name
 	createdAt := p.createdAt
@@ -878,32 +961,35 @@ func (m *Manager) restartLocked(id, newDir string, carryConv bool, cols, rows in
 	}
 	m.mu.Unlock()
 
-	wasAlive := paneMode == string(ModeAgy) && m.isAgyAliveNow(id, oldPID, oldState)
+	wasAlive := paneMode == string(ModeAgy) && m.isAgyAliveNow(pBackend, id, oldPID, oldState)
 
 	// Capture any conversation ID written right before restart.
 	convID := oldConvID
 	if convID == "" && carryConv && paneMode == string(ModeAgy) {
-		if data, err := os.ReadFile(shim.LogPathWin(m.d.DataDir, id)); err == nil && len(data) > 0 {
+		logPath := pBackend.LogPathLocal(m.d.DataDir, id)
+		if data, err := os.ReadFile(logPath); err == nil && len(data) > 0 {
 			var tr convlog.Tracker
 			if found, _ := tr.Feed(data); strings.TrimSpace(found) != "" {
 				convID = strings.TrimSpace(found)
 			}
 		}
-		if convID == "" && m.d.HistoryJSONL != "" {
-			if wsl, err := paths.WinToWSL(oldDir); err == nil {
-				if found, ok := convlog.FromHistoryJSONL(m.d.HistoryJSONL, wsl, createdAt, m.d.Now()); ok {
-					m.mu.Lock()
-					owner, openElsewhere := m.conv[found]
-					m.mu.Unlock()
-					if !openElsewhere || owner == id {
-						convID = found
+		if convID == "" {
+			if histPath := pBackend.HistoryJSONL(); histPath != "" {
+				if wsKey, caseInsensitive, ok := pBackend.WorkspaceKey(oldDir); ok {
+					if found, ok := convlog.FromHistoryJSONLMatch(histPath, wsKey, caseInsensitive, createdAt, m.d.Now()); ok {
+						m.mu.Lock()
+						owner, openElsewhere := m.conv[found]
+						m.mu.Unlock()
+						if !openElsewhere || owner == id {
+							convID = found
+						}
 					}
 				}
 			}
 		}
 	}
 
-	// Stop old ConPTY and ensure no lingering agy process remains in WSL.
+	// Stop old PTY and run mode-specific process cleanup.
 	if oldSess != nil {
 		if wasAlive {
 			oldSess.Write([]byte{3})
@@ -912,10 +998,11 @@ func (m *Manager) restartLocked(id, newDir string, carryConv bool, cols, rows in
 		}
 		oldSess.Close()
 	}
-	if paneMode == string(ModeAgy) && m.d.KillInWSL != nil {
-		m.d.KillInWSL(shim.LogPathWSL(m.d.LogDirWSL, id))
+	if paneMode == string(ModeAgy) {
+		_ = pBackend.CleanupPane(m.d.DataDir, id, oldPID)
 	}
-	os.Remove(shim.StatePathWin(m.d.DataDir, id))
+	statePath := pBackend.StatePathLocal(m.d.DataDir, id)
+	os.Remove(statePath)
 
 	targetDir := oldDir
 	dirChanged := false
@@ -949,15 +1036,35 @@ func (m *Manager) restartLocked(id, newDir string, carryConv bool, cols, rows in
 	m.mu.Unlock()
 
 	restartPolicy := perm.PolicyAuto
-	if paneMode == string(ModeAgy) {
+	if curPolicy != "" {
 		if pol, err := perm.Normalize(curPolicy); err == nil {
 			restartPolicy = pol
 		}
 		_ = perm.WritePanePolicy(m.d.DataDir, id, restartPolicy)
 	}
 
-	cmd := m.buildCmd(launchMode, convID, restartPolicy)
-	newSess, err := m.d.Start(pty.Options{CmdLine: cmd, Dir: targetDir, Env: m.env(id), Cols: cols, Rows: rows})
+	if dir := filepath.Dir(statePath); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o755)
+	}
+	spec, err := pBackend.BuildLaunch(terminal.LaunchRequest{
+		PaneID:  id,
+		Mode:    toLaunchMode(launchMode),
+		Dir:     targetDir,
+		ConvID:  convID,
+		DataDir: m.d.DataDir,
+		BaseEnv: m.launchEnv(pBackend),
+	})
+	if err != nil {
+		m.mu.Lock()
+		p.restarting = false
+		m.mu.Unlock()
+		p.closeOnce.Do(func() { m.finish(p) })
+		return Info{}, err
+	}
+	if restartPolicy == perm.PolicyAllowAll {
+		spec.CmdLine += " --dangerously-skip-permissions"
+	}
+	newSess, err := m.d.Start(pty.Options{CmdLine: spec.CmdLine, Dir: spec.Dir, Env: spec.Env, Cols: cols, Rows: rows})
 	if err != nil {
 		m.mu.Lock()
 		p.restarting = false
@@ -1086,6 +1193,33 @@ func (m *Manager) PIDs() map[uint32]string {
 	return out
 }
 
+// TrackedPanes returns per-pane PID and terminal-mode patrol/liveness metadata for open panes.
+func (m *Manager) TrackedPanes() []TrackedPane {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]TrackedPane, 0, len(m.order))
+	for _, id := range m.order {
+		p := m.panes[id]
+		if p == nil || p.closing || p.restarting || p.sess == nil {
+			continue
+		}
+		tp := TrackedPane{
+			PaneID:          id,
+			PID:             uint32(p.sess.PID()),
+			Mode:            p.info.Mode,
+			GuardPowerShell: true,
+			AgyProcessNames: []string{"wsl.exe"},
+		}
+		if p.backend != nil {
+			tp.Terminal = p.backend.Kind()
+			tp.GuardPowerShell = p.backend.GuardPowerShell()
+			tp.AgyProcessNames = append([]string(nil), p.backend.AgyProcessNames()...)
+		}
+		out = append(out, tp)
+	}
+	return out
+}
+
 func (m *Manager) List() []Info {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1103,6 +1237,7 @@ func (m *Manager) finish(p *pane) {
 	p.closing = true
 	sess := p.sess
 	p.sess = nil
+	pBackend := p.backend
 	delete(m.panes, p.info.ID)
 	for i, id := range m.order {
 		if id == p.info.ID {
@@ -1117,26 +1252,30 @@ func (m *Manager) finish(p *pane) {
 	}
 	m.mu.Unlock()
 
+	var rootPID uint32
 	if sess != nil {
+		rootPID = uint32(sess.PID())
 		sess.Close()
 	}
 	p.cancel()
 	<-p.followDone // final log read may still report a conversation ID
-	if m.d.KillInWSL != nil {
-		m.d.KillInWSL(shim.LogPathWSL(m.d.LogDirWSL, p.info.ID))
+	if pBackend != nil {
+		_ = pBackend.CleanupPane(m.d.DataDir, p.info.ID, rootPID)
 	}
 
 	m.mu.Lock()
 	convID, key := p.info.ConvID, p.key
 	m.mu.Unlock()
-	if convID == "" && key == "" && m.d.HistoryJSONL != "" && m.mayHaveRunAgy(p) {
-		if wsl, err := paths.WinToWSL(p.info.Dir); err == nil {
-			if id, ok := convlog.FromHistoryJSONL(m.d.HistoryJSONL, wsl, p.createdAt, m.d.Now()); ok {
-				m.mu.Lock()
-				_, openElsewhere := m.conv[id]
-				m.mu.Unlock()
-				if !openElsewhere {
-					convID = id
+	if convID == "" && key == "" && pBackend != nil && m.mayHaveRunAgy(p) {
+		if histPath := pBackend.HistoryJSONL(); histPath != "" {
+			if wsKey, caseInsensitive, ok := pBackend.WorkspaceKey(p.info.Dir); ok {
+				if id, ok := convlog.FromHistoryJSONLMatch(histPath, wsKey, caseInsensitive, p.createdAt, m.d.Now()); ok {
+					m.mu.Lock()
+					_, openElsewhere := m.conv[id]
+					m.mu.Unlock()
+					if !openElsewhere {
+						convID = id
+					}
 				}
 			}
 		}
@@ -1152,19 +1291,29 @@ func (m *Manager) finish(p *pane) {
 		}
 		m.persistMu.Unlock()
 	}
-	os.Remove(shim.LogPathWin(m.d.DataDir, p.info.ID))
-	os.Remove(shim.StatePathWin(m.d.DataDir, p.info.ID))
+	logPath := shim.LogPathWin(m.d.DataDir, p.info.ID)
+	statePath := shim.StatePathWin(m.d.DataDir, p.info.ID)
+	if pBackend != nil {
+		logPath = pBackend.LogPathLocal(m.d.DataDir, p.info.ID)
+		statePath = pBackend.StatePathLocal(m.d.DataDir, p.info.ID)
+	}
+	os.Remove(logPath)
+	os.Remove(statePath)
 	perm.RemovePanePolicy(m.d.DataDir, p.info.ID)
 	if m.d.Events != nil {
 		m.d.Events.Exit(p.info.ID)
 	}
 }
 
-// mayHaveRunAgy reports whether the pane could have run agy: agy panes always, plain panes only if the shim wrote a log.
+// mayHaveRunAgy reports whether the pane could have run agy: agy panes always, plain panes only if a log was written.
 func (m *Manager) mayHaveRunAgy(p *pane) bool {
 	if p.mode != ModePlain {
 		return true
 	}
-	_, err := os.Stat(shim.LogPathWin(m.d.DataDir, p.info.ID))
+	logPath := shim.LogPathWin(m.d.DataDir, p.info.ID)
+	if p.backend != nil {
+		logPath = p.backend.LogPathLocal(m.d.DataDir, p.info.ID)
+	}
+	_, err := os.Stat(logPath)
 	return err == nil
 }

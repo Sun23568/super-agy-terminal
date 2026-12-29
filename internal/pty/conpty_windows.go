@@ -8,14 +8,18 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/UserExistsError/conpty"
 	"golang.org/x/sys/windows"
+
+	"superter/internal/psguard"
 )
 
 type session struct {
 	c      *conpty.ConPty
-	mu     sync.RWMutex // guards Write/Resize against Close releasing native handles
+	job    windows.Handle // optional Windows Job Object for atomic child process reclamation
+	mu     sync.RWMutex   // guards Write/Resize against Close releasing native handles
 	closed atomic.Bool
 	exited chan struct{}
 	code   int
@@ -23,7 +27,7 @@ type session struct {
 	once   sync.Once
 }
 
-// Start launches CmdLine attached to a new ConPTY.
+// Start launches CmdLine attached to a new ConPTY and binds it to a kill-on-close Job Object.
 var Start Starter = func(o Options) (Session, error) {
 	cols, rows := o.Cols, o.Rows
 	if cols < 2 {
@@ -43,7 +47,11 @@ var Start Starter = func(o Options) (Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &session{c: c, exited: make(chan struct{})}
+	s := &session{
+		c:      c,
+		job:    attachKillOnCloseJob(uint32(c.Pid())),
+		exited: make(chan struct{}),
+	}
 	// Only this goroutine waits on the process handle; Close releases handles after it returns.
 	go func() {
 		code, err := c.Wait(context.Background())
@@ -51,6 +59,63 @@ var Start Starter = func(o Options) (Session, error) {
 		close(s.exited)
 	}()
 	return s, nil
+}
+
+func attachKillOnCloseJob(pid uint32) windows.Handle {
+	if pid == 0 {
+		return 0
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil || job == 0 {
+		return 0
+	}
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	); err != nil {
+		windows.CloseHandle(job)
+		return 0
+	}
+	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, pid)
+	if err != nil {
+		windows.CloseHandle(job)
+		return 0
+	}
+	err = windows.AssignProcessToJobObject(job, proc)
+	windows.CloseHandle(proc)
+	if err != nil {
+		windows.CloseHandle(job)
+		return 0
+	}
+	return job
+}
+
+func terminatePID(pid uint32) {
+	if pid == 0 {
+		return
+	}
+	if h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid); err == nil {
+		_ = windows.TerminateProcess(h, 1)
+		_ = windows.CloseHandle(h)
+	}
+}
+
+// TerminateProcessTree terminates all descendants of rootPID (deepest first) and rootPID itself.
+func TerminateProcessTree(rootPID uint32) error {
+	if rootPID == 0 {
+		return nil
+	}
+	if procs, err := psguard.Snapshot(); err == nil && len(procs) > 0 {
+		for _, pid := range psguard.Descendants(procs, rootPID) {
+			terminatePID(pid)
+		}
+	}
+	terminatePID(rootPID)
+	return nil
 }
 
 func (s *session) Read(p []byte) (int, error) {
@@ -88,18 +153,30 @@ func (s *session) Wait() (int, error) {
 	return s.code, s.err
 }
 
-// Close terminates the root process, waits for the wait goroutine to observe it,
-// then releases the pseudo console (which also ends other attached processes such as wsl.exe).
+// Close terminates the process tree (Job Object + descendant fallback), waits for the root
+// process to exit, then releases the pseudo console handles.
 func (s *session) Close() error {
 	var err error
 	s.once.Do(func() {
 		s.mu.Lock()
 		s.closed.Store(true)
+		job := s.job
+		s.job = 0
 		s.mu.Unlock()
-		if h, e := windows.OpenProcess(windows.PROCESS_TERMINATE, false, uint32(s.c.Pid())); e == nil {
-			windows.TerminateProcess(h, 1)
-			windows.CloseHandle(h)
+
+		rootPID := uint32(s.c.Pid())
+		var descendants []uint32
+		if procs, snapErr := psguard.Snapshot(); snapErr == nil && len(procs) > 0 {
+			descendants = psguard.Descendants(procs, rootPID)
 		}
+		if job != 0 {
+			_ = windows.TerminateJobObject(job, 1)
+			_ = windows.CloseHandle(job)
+		}
+		for _, pid := range descendants {
+			terminatePID(pid)
+		}
+		terminatePID(rootPID)
 		select {
 		case <-s.exited:
 		case <-time.After(5 * time.Second):

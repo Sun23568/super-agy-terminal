@@ -1,14 +1,15 @@
 import { Terminal, type IDisposable } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
-import { api, b64ToBytes, type PaneGitPayload, type PaneInfo, type PermissionPolicy } from './api'
+import { api, b64ToBytes, type PaneGitPayload, type PaneInfo, type PermissionPolicy, type TerminalBackendInfo } from './api'
 import { formatBranchDisplay, suppressTitlebarDrag } from './git-branch'
 import { formatPermissionButton } from './permission-policy'
 import { actionFor } from './keys'
 import { FONT_DEFAULT, accumulateWheel, clampFont, wheelDeltaPx } from './font'
-import { STATUS_ENABLED, initialStatus, onKey, onOutput, type StatusState } from './status'
+import { STATUS_ENABLED, T_QUIET, elapsed, initialStatus, onKey, onOutput, statusLabel, type StatusState, type TurnSignal } from './status'
 import { createPaneLinks, isOscLinkSupported } from './pane-links'
 import { applyRemoteRename, finishInlineRename } from './pane-rename'
+import { normalizeTerminalMode, terminalBadge, terminalTooltip } from './terminal-mode'
 import {
   applyAgyState,
   dismissExitBanner,
@@ -27,6 +28,7 @@ export type PaneHooks = {
   onResumeClick?: (id: string) => void
   onUsageClick?: () => void
   onToast?: (msg: string) => void
+  getTerminalBackends?: () => readonly TerminalBackendInfo[]
 }
 
 export class PaneView {
@@ -36,6 +38,7 @@ export class PaneView {
   readonly term: Terminal
   private fitAddon = new FitAddon()
   private bar: HTMLElement
+  private termBadgeEl: HTMLElement
   private nameEl: HTMLElement
   private branchEl: HTMLElement
   private dirEl: HTMLElement
@@ -43,6 +46,11 @@ export class PaneView {
   private usageBtn: HTMLButtonElement
   private alertEl: HTMLElement
   private dotEl: HTMLElement
+  private statusEl = document.createElement('span')
+  private signal: TurnSignal = 'unknown'
+  commandRunning = false
+  private nextSignalCheck = 0
+  private checkingSignal = false
   private exitBannerEl: HTMLElement
   private exitBannerTextEl: HTMLElement
   private exitBannerBtn: HTMLButtonElement
@@ -76,6 +84,8 @@ export class PaneView {
     this.bar.draggable = true
     this.dotEl = document.createElement('span')
     this.dotEl.className = 'status-dot'
+    this.termBadgeEl = document.createElement('span')
+    this.termBadgeEl.className = 'term-badge'
     this.nameEl = document.createElement('span')
     this.nameEl.className = 'name'
     this.alertEl = document.createElement('span')
@@ -93,7 +103,8 @@ export class PaneView {
     this.usageBtn.textContent = '用量'
     this.usageBtn.title = '查看账号用量 /usage (Ctrl+Shift+U)'
     if (STATUS_ENABLED) this.bar.append(this.dotEl)
-    this.bar.append(this.nameEl, this.alertEl, this.branchEl, this.dirEl, this.permBtn, this.usageBtn)
+    this.statusEl.className = 'pane-state'
+    this.bar.append(this.termBadgeEl, this.nameEl, this.statusEl, this.alertEl, this.branchEl, this.dirEl, this.permBtn, this.usageBtn)
 
     this.exitBannerEl = document.createElement('div')
     this.exitBannerEl.className = 'exit-banner hidden'
@@ -278,31 +289,65 @@ export class PaneView {
   }
 
   write(b64: string) {
-    if (STATUS_ENABLED) this.setStatus(onOutput(this.status, Date.now()))
+    if (STATUS_ENABLED) {
+      const next = onOutput(this.status, Date.now())
+      if (next.lastOutput !== this.status.lastOutput) this.signal = 'unknown'
+      this.setStatus(next)
+    }
     this.term.write(b64ToBytes(b64))
   }
 
   /** Record user key input for echo suppression and Enter arming. */
   recordKey(isEnter: boolean) {
+    if (isEnter) {
+      this.signal = 'unknown'
+      this.nextSignalCheck = 0
+    }
     if (STATUS_ENABLED) this.setStatus(onKey(this.status, Date.now(), isEnter))
+  }
+
+  turnSignal(now: number): TurnSignal {
+    if (this.mode === 'plain') return this.commandRunning ? 'working' : 'unknown'
+    const { status, armed, lastOutput, runStart } = this.status
+    if (!armed || !this.info.convId ||
+        (status !== 'running' && status !== 'quiet') || now - lastOutput < T_QUIET ||
+        this.checkingSignal || now < this.nextSignalCheck) return this.signal
+    const conv = this.info.convId
+    this.checkingSignal = true
+    this.nextSignalCheck = now + (status === 'quiet' ? 10000 : 3000)
+    api.paneTurnSignal(this.id, runStart).then(signal => {
+      if (this.info.convId === conv && this.status.runStart === runStart && this.status.lastOutput === lastOutput) {
+        this.signal = signal
+      }
+    }).catch(() => {}).finally(() => { this.checkingSignal = false })
+    return this.signal
   }
 
   /** Store the status state and reflect it on the status dot. */
   setStatus(s: StatusState) {
+    const previous = this.status
     this.status = s
-    this.dotEl.classList.toggle('running', s.status === 'running')
-    this.dotEl.classList.toggle('done', s.status === 'done')
-    this.dotEl.classList.toggle('waiting', s.status === 'waiting')
-    this.dotEl.classList.toggle('unread', s.unread)
-    this.dotEl.title = { running: '进行中', done: '完成', waiting: '等待输入' }[s.status]
+    if (this.dotEl.title && previous.status === s.status && previous.unread === s.unread && previous.armed === s.armed) return
+    this.dotEl.className = 'status-dot ' + s.status + (s.unread ? ' unread' : '')
+    this.dotEl.title = statusLabel(s)
+    this.renderClock(Date.now())
   }
 
-  /** Text currently visible in the terminal viewport. */
+  renderClock(now: number) {
+    const timer = elapsed(this.status, now)
+    const text = timer ? statusLabel(this.status) + ' ' + timer : statusLabel(this.status)
+    if (this.statusEl.textContent !== text) this.statusEl.textContent = text
+  }
+
+  /** Read the live screen, even when the user has scrolled back. */
   screenText(): string {
     const buf = this.term.buffer.active
     const lines: string[] = []
-    for (let y = buf.viewportY; y < buf.viewportY + this.term.rows; y++) {
-      lines.push(buf.getLine(y)?.translateToString(true) ?? '')
+    for (let y = buf.baseY; y < buf.baseY + this.term.rows; y++) {
+      const line = buf.getLine(y)
+      if (!line) continue
+      if (line.isWrapped && lines.length) lines[lines.length - 1] += line.translateToString(true)
+      else lines.push(line.translateToString(true))
     }
     return lines.join('\n')
   }
@@ -341,6 +386,11 @@ export class PaneView {
 
   setAgyState(state: 'running' | 'exited') {
     if (this.info.mode !== 'agy') return
+    if (state === 'exited' && !this.agyExited) {
+      this.setStatus({ ...this.status, status: 'exited', unread: !document.hasFocus() || !this.el.classList.contains('focused') })
+    } else if (state === 'running' && this.agyExited) {
+      this.setStatus(initialStatus(Date.now()))
+    }
     this.exitBannerState = applyAgyState(this.exitBannerState, state)
     if (state === 'running') this.resuming = false
     this.renderExitBanner()
@@ -352,6 +402,9 @@ export class PaneView {
   }
 
   onRestarted(info: PaneInfo, reason: 'dir' | 'resume' | 'permission') {
+    this.commandRunning = false
+    this.signal = 'unknown'
+    this.nextSignalCheck = 0
     this.info = info
     this.exitBannerState = resetExitBanner()
     this.resuming = false
@@ -394,6 +447,10 @@ export class PaneView {
 
   get titlebar() {
     return this.bar
+  }
+
+  get permissionAnchor() {
+    return this.permBtn.offsetWidth ? this.permBtn : this.bar
   }
 
   get fontSize(): number {
@@ -494,13 +551,17 @@ export class PaneView {
 
   private renderPermission() {
     const d = formatPermissionButton(this.info.mode, this.info.permissionPolicy)
-    this.permBtn.className = d.visible ? `perm-btn ${d.badgeClass}` : 'perm-btn hidden'
+    this.permBtn.className = d.visible && this.info.permissionPolicy ? `perm-btn ${d.badgeClass}` : 'perm-btn hidden'
     this.permBtn.textContent = d.text
     this.permBtn.title = d.title
   }
 
   private render() {
+    const termMode = normalizeTerminalMode(this.info.terminal)
     this.bar.style.background = this.info.color
+    this.termBadgeEl.textContent = terminalBadge(termMode)
+    this.termBadgeEl.className = `term-badge ${termMode}`
+    this.termBadgeEl.title = terminalTooltip(termMode, this.hooks.getTerminalBackends?.())
     this.nameEl.textContent = this.info.name
     this.nameEl.title = this.info.name
     this.dirEl.textContent = this.info.dir

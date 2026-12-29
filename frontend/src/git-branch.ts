@@ -62,18 +62,19 @@ export function formatBranchDisplay(payload: PaneGitPayload): BranchDisplay {
       lines.push(isWorktree ? `Worktree：${worktree}` : `目录：${worktree}`)
     }
     if (manual) {
-      lines.push('模式：手动锁定（点击切换）')
+      lines.push('手动锁定 · 点击切换跟踪目标')
     } else if (isWorktree) {
-      lines.push('模式：自动跟踪（点击切换）')
+      lines.push('自动跟踪 · 点击切换跟踪目标')
     } else if (hasWorktrees) {
-      lines.push('点击切换 worktree')
+      lines.push('点击切换跟踪目标')
     }
+    if (clickable) lines.push('此处仅设置标题栏显示的分支。更改工作目录请按 Ctrl+Shift+G。')
     title = lines.join('\n')
   }
 
   return {
     visible: true,
-    text: `⎇ ${branch}`,
+    text: manual ? `跟踪 · ⎇ ${branch}` : `⎇ ${branch}`,
     title,
     clickable,
     isWorktree,
@@ -92,7 +93,7 @@ export function worktreeLabel(item: GitWorktreeItem): string {
 
 /** Reports whether a pane status transition should trigger a fresh git branch check. */
 export function shouldRefreshGitOnStatusTransition(prev: PaneStatus, next: PaneStatus): boolean {
-  return prev === 'running' && (next === 'done' || next === 'waiting')
+  return (prev === 'running' || prev === 'quiet') && next !== 'running' && next !== 'quiet'
 }
 
 /** Handles keydown while the worktree menu is open, blocking terminal leakage. */

@@ -55,6 +55,65 @@ export function leaves(root: Node | null): string[] {
 
 export type Rect = { x: number; y: number; w: number; h: number }
 
+// A row uses equal widths even when the last row has fewer panes.
+function join(nodes: Node[], dir: Split['dir']): Node {
+  if (nodes.length === 1) return nodes[0]
+  const mid = Math.ceil(nodes.length / 2)
+  return {
+    kind: 'split', dir, ratio: mid / nodes.length,
+    a: join(nodes.slice(0, mid), dir),
+    b: join(nodes.slice(mid), dir),
+  }
+}
+
+export function balance(ids: string[], width: number, height: number): Node | null {
+  if (!ids.length) return null
+  // Favor readable terminal widths and avoid a long strip of short panes.
+  let rows = 1
+  let best = 0
+  for (let count = 1; count <= ids.length; count++) {
+    const columns = Math.ceil(ids.length / count)
+    const score = Math.min(width / columns / 320, height / count / 200)
+    if (score > best) {
+      best = score
+      rows = count
+    }
+  }
+  const lines: Node[] = []
+  let start = 0
+  for (let i = 0; i < rows; i++) {
+    const end = start + Math.ceil((ids.length - start) / (rows - i))
+    lines.push(join(ids.slice(start, end).map(leaf), 'row'))
+    start = end
+  }
+  return join(lines, 'col')
+}
+
+/** Honor an explicit split when it fits. For manual layouts only subdivide one pane. */
+export function insertPane(root: Node | null, id: string, width: number, height: number,
+  manual: boolean, target: string | null, dir: Split['dir'] | 'auto'): Node {
+  if (!root) return leaf(id)
+  const sizes = rects(root, { x: 0, y: 0, w: width, h: height })
+  const current = target && sizes.get(target)
+  if (current && dir !== 'auto' && (dir === 'row' ? current.w >= 644 : current.h >= 404)) {
+    return splitPane(root, target, id, dir)
+  }
+  if (!manual) return balance([...sizes.keys(), id], width, height)!
+  let best = -1
+  let nextDir: Split['dir'] = 'row'
+  for (const [paneId, size] of sizes) {
+    const cols = size.w / 320
+    const rows = size.h / 200
+    const score = Math.min(Math.max(cols, rows) / 2, cols, rows)
+    if (score > best) {
+      best = score
+      target = paneId
+      nextDir = cols >= rows ? 'row' : 'col'
+    }
+  }
+  return splitPane(root, target, id, nextDir)
+}
+
 export function rects(root: Node | null, r: Rect = { x: 0, y: 0, w: 1, h: 1 }, out = new Map<string, Rect>()): Map<string, Rect> {
   if (!root) return out
   if (root.kind === 'leaf') {

@@ -82,6 +82,8 @@ describe('blobToBase64 and formatClipboardImageForMode', () => {
     }
     expect(formatClipboardImageForMode(saved, 'agy')).toBe(`'${saved.wslPath}'${AGY_IMAGE_PASTE_SUFFIX}`)
     expect(formatClipboardImageForMode(saved, 'plain')).toBe(`"${saved.winPath}" `)
+    expect(formatClipboardImageForMode(saved, 'agy', 'powershell')).toBe(`"${saved.winPath}"`)
+    expect(formatClipboardImageForMode(saved, 'plain', 'powershell')).toBe(`'${saved.winPath}' `)
   })
 })
 

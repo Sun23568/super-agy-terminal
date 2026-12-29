@@ -8,10 +8,11 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
-var convRe = regexp.MustCompile(`(?:Created|Streaming) conversation ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
+var convRe = regexp.MustCompile(`(?:Created|Streaming|Resuming) conversation ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
 
 // Tracker extracts the latest conversation ID from agy log output fed in arbitrary chunks.
 type Tracker struct {
@@ -121,11 +122,21 @@ func (f *follower) sameHead(file *os.File) bool {
 
 // FromHistoryJSONL finds the last conversationId for wslDir with a timestamp in [from, to].
 func FromHistoryJSONL(path, wslDir string, from, to time.Time) (string, bool) {
+	return FromHistoryJSONLMatch(path, wslDir, false, from, to)
+}
+
+// FromHistoryJSONLMatch finds the last conversationId for workspace with a timestamp in [from, to].
+// When caseInsensitive is true, Windows directory keys are normalized (case-insensitive, slashes unified).
+func FromHistoryJSONLMatch(path, workspace string, caseInsensitive bool, from, to time.Time) (string, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", false
 	}
 	defer f.Close()
+	wantKey := workspace
+	if caseInsensitive {
+		wantKey = normalizeWinWorkspace(workspace)
+	}
 	var best string
 	var bestTs int64
 	sc := bufio.NewScanner(f)
@@ -136,7 +147,14 @@ func FromHistoryJSONL(path, wslDir string, from, to time.Time) (string, bool) {
 			Workspace      string `json:"workspace"`
 			ConversationID string `json:"conversationId"`
 		}
-		if json.Unmarshal(sc.Bytes(), &e) != nil || e.ConversationID == "" || e.Workspace != wslDir {
+		if json.Unmarshal(sc.Bytes(), &e) != nil || e.ConversationID == "" {
+			continue
+		}
+		if caseInsensitive {
+			if normalizeWinWorkspace(e.Workspace) != wantKey {
+				continue
+			}
+		} else if e.Workspace != wantKey {
 			continue
 		}
 		ts := time.UnixMilli(e.Timestamp)
@@ -148,6 +166,18 @@ func FromHistoryJSONL(path, wslDir string, from, to time.Time) (string, bool) {
 		}
 	}
 	return best, best != ""
+}
+
+func normalizeWinWorkspace(dir string) string {
+	d := strings.TrimSpace(dir)
+	if d == "" {
+		return ""
+	}
+	d = strings.ReplaceAll(d, "/", `\`)
+	if len(d) >= 2 && d[1] == ':' && strings.TrimRight(d[2:], `\`) == "" {
+		return strings.ToLower(d[:2]) + `\`
+	}
+	return strings.ToLower(strings.TrimRight(d, `\`))
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }

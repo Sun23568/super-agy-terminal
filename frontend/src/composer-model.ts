@@ -1,3 +1,4 @@
+import type { TerminalMode } from './api'
 import { SUPPORTED_IMAGE_MIMES } from './clipboard-paste'
 import { formatDropped } from './drop-paths'
 
@@ -54,8 +55,12 @@ export function extractPasteEventImage(
   return null
 }
 
-export function formatPlainComposerPayload(text: string, winPaths: string[]): string {
-  const formattedPaths = winPaths.length > 0 ? formatDropped(winPaths, 'plain').trimEnd() : ''
+export function formatPlainComposerPayload(
+  text: string,
+  winPaths: string[],
+  terminal: TerminalMode = 'wsl',
+): string {
+  const formattedPaths = winPaths.length > 0 ? formatDropped(winPaths, 'plain', terminal).trimEnd() : ''
   if (formattedPaths && text) return `${formattedPaths} ${text}`
   return formattedPaths || text
 }

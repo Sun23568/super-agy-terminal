@@ -1,4 +1,5 @@
 import { api, type UsageReport } from './api'
+import { terminalModeLabel } from './terminal-mode'
 import { trapTab } from './snippet-palette'
 import { clampPercent, formatFetchedTime, formatResetLabel, formatWindowLabel, usageTone } from './usage-model'
 
@@ -15,6 +16,8 @@ export class UsageModal {
   private errorEl: HTMLElement
   private bodyEl: HTMLElement
   private cached: UsageReport | null = null
+  private paneId?: string
+  private title = document.createElement('span')
   private loading = false
   private reqSeq = 0
   open = false
@@ -46,7 +49,7 @@ export class UsageModal {
     const head = document.createElement('div')
     head.className = 'dir-picker-head'
 
-    const title = document.createElement('span')
+    const title = this.title
     title.className = 'dir-picker-title'
     title.textContent = '账号用量 (/usage)'
 
@@ -82,12 +85,15 @@ export class UsageModal {
     this.el.append(this.dialog)
   }
 
-  toggle() {
-    this.open ? this.hide() : this.show()
+  toggle(paneId?: string, terminal?: string) {
+    this.open ? this.hide() : this.show(paneId, terminal)
   }
 
-  show() {
+  show(paneId?: string, terminal?: string) {
     if (this.open) return
+    if (this.paneId !== paneId) this.cached = null
+    this.paneId = paneId
+    this.title.textContent = paneId ? `${terminalModeLabel(terminal)} 账号用量` : '账号用量 (/usage)'
     this.open = true
     this.el.classList.remove('hidden')
     this.onOpen()
@@ -116,7 +122,7 @@ export class UsageModal {
     if (!this.cached) this.renderBody()
 
     try {
-      const report = await api.getUsage()
+      const report = await api.getUsage(this.paneId)
       if (!this.open || seq !== this.reqSeq) return
       this.cached = report
       this.loading = false

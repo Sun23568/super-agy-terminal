@@ -19,6 +19,15 @@ import (
 var ptyStart = pty.Start
 
 func killInWSL(sysRoot, distro, logPath string) error { return nil }
+func killProcessTree(rootPID uint32) error            { return nil }
+
+func runNativeAgyUsage(ctx context.Context, agyExe string) ([]byte, error) {
+	bin := strings.TrimSpace(agyExe)
+	if bin == "" {
+		bin = "agy"
+	}
+	return exec.CommandContext(ctx, bin, "usage", "--json").Output()
+}
 
 func runAgyUsage(ctx context.Context, _ string, _ string) ([]byte, error) {
 	return exec.CommandContext(ctx, "agy", "usage", "--json").Output()
@@ -57,6 +66,37 @@ func execTitleCmd(_ context.Context, cmd *exec.Cmd) ([]byte, error) {
 		return stdout.Bytes(), runErr
 	}
 	return stdout.Bytes(), nil
+}
+
+func runNativeAgyTitle(ctx context.Context, agyExe, workDir, prompt string) ([]byte, error) {
+	bin := strings.TrimSpace(agyExe)
+	if bin == "" {
+		bin = "agy"
+	}
+	input, err := autotitle.BuildStreamJSONInput(prompt)
+	if err != nil {
+		return nil, err
+	}
+	if workDir != "" {
+		_ = os.MkdirAll(workDir, 0o755)
+	}
+	execOnce := func(model string) ([]byte, error) {
+		args := []string{"--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json", "--print-timeout", "45s"}
+		if model != "" {
+			args = append([]string{"--model", model}, args...)
+		}
+		cmd := exec.CommandContext(ctx, bin, args...)
+		if workDir != "" {
+			cmd.Dir = workDir
+		}
+		cmd.Stdin = bytes.NewReader(input)
+		return execTitleCmd(ctx, cmd)
+	}
+	out, err := execOnce(preferredTitleModel)
+	if ctx.Err() == nil && isModelSelectionError(out, err) {
+		return execOnce("")
+	}
+	return out, err
 }
 
 func runAgyTitle(ctx context.Context, _, _, workDir, prompt string) ([]byte, error) {

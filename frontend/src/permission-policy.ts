@@ -84,7 +84,7 @@ export function formatPermissionButton(mode: 'agy' | 'plain', raw?: string | nul
     visible: true,
     policy: meta.value,
     text: `权限:${meta.shortLabel}`,
-    title: `权限标准：${meta.label}\n${meta.description}\n点击切换（Ctrl+Shift+M 循环切换）`,
+    title: `权限标准：${meta.label}\n${meta.description}\n打开权限菜单 (Ctrl+Shift+M)`,
     badgeClass: meta.badgeClass,
   }
 }

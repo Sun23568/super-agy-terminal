@@ -205,6 +205,7 @@ type State struct {
 	LastDir           string         `json:"lastDir"`
 	RecentDirs        []string       `json:"recentDirs,omitempty"`
 	SeededFromHistory bool           `json:"seededFromHistory,omitempty"`
+	TerminalMode      string         `json:"terminalMode,omitempty"`
 	Snippets          []Snippet      `json:"snippets"`
 	SnippetsSeeded    bool           `json:"snippetsSeeded,omitempty"`
 	FileOpen          FileOpenConfig `json:"fileOpen,omitempty"`

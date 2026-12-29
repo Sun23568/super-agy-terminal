@@ -110,3 +110,18 @@ func TestFromHistoryJSONL(t *testing.T) {
 		t.Fatalf("%q %v", id, ok)
 	}
 }
+
+func TestFromHistoryJSONLMatchWindowsCaseInsensitive(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "history.jsonl")
+	base := time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)
+	ms := func(d time.Duration) string { return itoa(base.Add(d).UnixMilli()) }
+	lines := `{"display":"hi","timestamp":` + ms(time.Minute) + `,"workspace":"D:\\我的 项目\\Space Test","conversationId":"win-conv-1"}` + "\n" +
+		`{"display":"hi2","timestamp":` + ms(2*time.Minute) + `,"workspace":"d:/我的 项目/space test/","conversationId":"win-conv-2"}` + "\n"
+	if err := os.WriteFile(p, []byte(lines), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id, ok := FromHistoryJSONLMatch(p, `D:\我的 项目\space test`, true, base, base.Add(10*time.Minute))
+	if !ok || id != "win-conv-2" {
+		t.Fatalf("got (%q, %v), want (win-conv-2, true)", id, ok)
+	}
+}

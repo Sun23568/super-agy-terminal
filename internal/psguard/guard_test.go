@@ -54,3 +54,26 @@ func TestHasDescendant(t *testing.T) {
 		t.Fatalf("unexpected non-root 300 in %+v", got)
 	}
 }
+
+func TestHasAnyDescendantAndDescendants(t *testing.T) {
+	procs := []Proc{
+		{100, 1, "pwsh.exe"},
+		{101, 100, "agy.exe"},
+		{102, 101, "node.exe"},
+		{200, 1, "powershell.exe"},
+		{201, 200, "conhost.exe"},
+		{5, 6, "a.exe"},
+		{6, 5, "b.exe"},
+	}
+	got := HasAnyDescendant(procs, []uint32{100, 200}, []string{"agy.exe", "agy"})
+	if !got[100] || got[200] {
+		t.Fatalf("HasAnyDescendant = %+v", got)
+	}
+	desc := Descendants(procs, 100)
+	if len(desc) != 2 || desc[0] != 102 || desc[1] != 101 {
+		t.Fatalf("Descendants(100) = %v, want [102 101]", desc)
+	}
+	if d := Descendants(procs, 5); len(d) != 1 || d[0] != 6 {
+		t.Fatalf("Descendants(cycle 5) = %v, want [6]", d)
+	}
+}

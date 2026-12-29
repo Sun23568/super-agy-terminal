@@ -68,6 +68,7 @@ describe('formatBranchDisplay', () => {
     })
     expect(d.clickable).toBe(true)
     expect(d.manual).toBe(true)
+    expect(d.text).toContain('跟踪')
     expect(d.title).toContain('手动锁定')
   })
 

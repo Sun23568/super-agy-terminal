@@ -1,3 +1,21 @@
+export type TerminalMode = 'powershell' | 'wsl' | 'macos'
+export type TerminalBackendInfo = {
+  kind: TerminalMode
+  label: string
+  badge: string
+  plainLabel: string
+  supported: boolean
+  available: boolean
+  agyReady: boolean
+  shellPath: string
+  agyPath: string
+  unavailableReason?: string
+  agyError?: string
+}
+export type TerminalConfig = {
+  defaultMode: TerminalMode
+  backends: TerminalBackendInfo[]
+}
 export type PaneInfo = {
   id: string
   name: string
@@ -6,6 +24,7 @@ export type PaneInfo = {
   convId: string
   mode: 'agy' | 'plain'
   permissionPolicy?: PermissionPolicy
+  terminal?: TerminalMode
 }
 export type HistoryRecord = {
   key: string
@@ -13,6 +32,7 @@ export type HistoryRecord = {
   name: string
   color: string
   dir: string
+  terminal?: TerminalMode
   paneId: string
   createdAt: string
   closedAt: string
@@ -88,7 +108,15 @@ declare global {
 const app = () => window.go.main.App
 
 export const api = {
+  enableCloseGuard: (): Promise<void> => app().EnableCloseGuard(),
+  resolveClose: (approve: boolean): Promise<void> => app().ResolveClose(approve),
+  paneTurnSignal: (id: string, startedAt: number): Promise<import('./status').TurnSignal> =>
+    app().PaneTurnSignal(id, startedAt),
   createPane: (dir: string, mode: Mode, cols: number, rows: number): Promise<PaneInfo> => app().CreatePane(dir, mode, cols, rows),
+  createPaneWithTerminal: (dir: string, mode: Mode, terminalMode: TerminalMode | '', cols: number, rows: number): Promise<PaneInfo> =>
+    app().CreatePaneWithTerminal(dir, mode, terminalMode, cols, rows),
+  getTerminalConfig: (): Promise<TerminalConfig> => app().GetTerminalConfig(),
+  setDefaultTerminalMode: (mode: TerminalMode): Promise<TerminalConfig> => app().SetDefaultTerminalMode(mode),
   restoreFromHistory: (key: string, cols: number, rows: number): Promise<RestoreResult> => app().RestoreFromHistory(key, cols, rows),
   changePaneDir: (id: string, dir: string, cols: number, rows: number): Promise<ChangeDirResult> =>
     app().ChangePaneDir(id, dir, cols, rows),
@@ -124,7 +152,7 @@ export const api = {
   openExternalUrl: (url: string): Promise<void> => app().OpenExternalURL(url),
   saveClipboardImage: (mimeType: string, dataBase64: string): Promise<SavedClipboardImage> =>
     app().SaveClipboardImage(mimeType, dataBase64),
-  getUsage: (): Promise<UsageReport> => app().GetUsage(),
+  getUsage: (id?: string): Promise<UsageReport> => id ? app().GetPaneUsage(id) : app().GetUsage(),
   appVersion: (): Promise<string> => app().AppVersion(),
   getUpdateMeta: (): Promise<UpdateMeta> => app().GetUpdateMeta(),
   checkUpdate: (manual: boolean): Promise<UpdateStatus> => app().CheckUpdate(manual),

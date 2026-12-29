@@ -6,6 +6,7 @@ import {
   T_QUIET,
   WAIT_PATTERNS,
   clearUnread,
+  elapsed,
   initialStatus,
   onKey,
   onOutput,
@@ -21,6 +22,7 @@ function makeCtx(overrides: Partial<TickCtx> = {}): TickCtx {
     focused: false,
     windowActive: true,
     screenText: () => '',
+    signal: 'answered',
     ...overrides,
   }
 }
@@ -30,12 +32,51 @@ describe('status constants', () => {
     expect(T_QUIET).toBe(3000)
     expect(T_ECHO).toBe(300)
     expect(MIN_ALERT_RUN).toBe(3000)
-    expect(WAIT_PATTERNS).toEqual([])
+    expect(WAIT_PATTERNS.length).toBeGreaterThan(0)
     expect(STATUS_ENABLED).toBe(true)
   })
 })
 
 describe('status state machine', () => {
+  test.each([
+    ['Waiting for approval: Continue? [y/N]', 'approval'],
+    ['Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit', 'approval'],
+    ['是否允许这次操作？', 'approval'],
+    ['Waiting for your answer', 'waiting'],
+    ['请选择一项', 'waiting'],
+    ['Error: Authentication failed', 'failed'],
+  ])('recognizes %s without treating silence as completion', (text, expected) => {
+    const ctx = makeCtx({ now: 3000, screenText: () => text })
+    const first = onTick(onKey(initialStatus(0), 0, true), ctx)
+    expect(first.state.status).toBe(expected)
+    expect(first.notify).toBe(true)
+    const redraw = onOutput(first.state, 4000)
+    expect(onTick(redraw, { ...ctx, now: 7000 }).notify).toBe(false)
+    const next = onKey(first.state, 9000, true)
+    expect(next.status).toBe('running')
+    expect(next.unread).toBe(false)
+    expect(elapsed(next, 72000)).toBe('1:03')
+  })
+
+  test('waits for a response, keeps active tools running, and distinguishes unknown silence', () => {
+    const submitted = onKey(initialStatus(0), 10000, true)
+    const waiting = onTick(submitted, makeCtx({ now: 13000, signal: 'unknown' }))
+    expect(waiting.state.status).toBe('running')
+    const quiet = onTick(waiting.state, makeCtx({ now: 18000, signal: 'unknown' }))
+    expect(quiet.state.status).toBe('quiet')
+    expect(quiet.notify).toBe(false)
+    expect(onTick(quiet.state, makeCtx({ now: 20000, signal: 'working' })).state.status).toBe('running')
+    expect(onTick(quiet.state, makeCtx({ now: 20000, signal: 'answered' })).state.status).toBe('done')
+    expect(onTick(quiet.state, makeCtx({ now: 20000, screenText: () => 'esc to interrupt' })).state.status).toBe('running')
+  })
+
+  test('does not match approvals in old output or change an exited pane', () => {
+    const ctx = makeCtx({ now: 9000, screenText: () => 'Waiting for approval\na\nb\nc\nd\ne\nf' })
+    expect(onTick(initialStatus(0), ctx).state.status).toBe('done')
+    const exited = { ...initialStatus(0), status: 'exited' as const }
+    expect(onTick(onOutput(exited, 1000), ctx).state).toBe(exited)
+  })
+
   test('starts running', () => {
     const s = initialStatus(0)
     expect(s.status).toBe('running')
@@ -182,6 +223,13 @@ describe('status state machine', () => {
     expect(res.notify).toBe(false)
   })
 
+  test('a silent external command keeps the shell active until its process exits', () => {
+    const s = onKey(initialStatus(0), 100, true)
+    const active = onTick(s, makeCtx({ mode: 'plain', now: 12000, signal: 'working' }))
+    expect(active.state.status).toBe('running')
+    expect(onTick(active.state, makeCtx({ mode: 'plain', now: 13000, signal: 'unknown' })).state.status).toBe('done')
+  })
+
   test('waiting status when agy mode and patterns match screenText', () => {
     let s = initialStatus(0)
     s = onKey(s, 0, true)
@@ -193,8 +241,8 @@ describe('status state machine', () => {
         mode: 'agy',
         focused: false,
         windowActive: true,
-        patterns: [/Allow once/],
-        screenText: () => 'Run command? Allow once / Deny',
+        patterns: [/Choose a color/],
+        screenText: () => 'Choose a color',
       }),
     )
     expect(res.state.status).toBe('waiting')

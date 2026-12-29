@@ -337,6 +337,10 @@ func (a *App) ApplyUpdate() error {
 		return fmt.Errorf("启动更新切换器失败: %w", err)
 	}
 
+	// The frontend already saved the workspace and confirmed interruption before applying.
+	a.closeMu.Lock()
+	a.closeApproved = true
+	a.closeMu.Unlock()
 	if a.quitFn != nil {
 		a.quitFn()
 	} else if a.ctx != nil {

@@ -23,7 +23,8 @@ type Record struct {
 	AutoTitleCount int       `json:"autoTitleCount,omitempty"`
 	Color          string    `json:"color"`
 	Dir            string    `json:"dir"`
-	PaneID         string    `json:"paneId"` // pane that last ran it; used to find leftover agy processes
+	Terminal       string    `json:"terminal,omitempty"` // "powershell" | "wsl" | "macos" (empty = legacy WSL)
+	PaneID         string    `json:"paneId"`             // pane that last ran it; used to find leftover agy processes
 	CreatedAt      time.Time `json:"createdAt"`
 	ClosedAt       time.Time `json:"closedAt"`
 }
@@ -191,7 +192,7 @@ func (s *Store) List(query string) []Record {
 	q := strings.ToLower(strings.TrimSpace(query))
 	out := make([]Record, 0, len(s.recs))
 	for _, r := range s.recs {
-		if q == "" || strings.Contains(strings.ToLower(r.Name), q) {
+		if q == "" || strings.Contains(strings.ToLower(r.Name), q) || strings.Contains(strings.ToLower(r.Dir), q) {
 			out = append(out, r)
 		}
 	}

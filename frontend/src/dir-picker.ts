@@ -1,4 +1,4 @@
-import { api } from './api'
+import { api, type Mode, type TerminalMode } from './api'
 import {
   clampActiveIndex,
   dirPickerLabels,
@@ -9,6 +9,19 @@ import {
   type DirPickerPurpose,
   type PickerMode,
 } from './dir-picker-model'
+import { plainTerminalLabel } from './terminal-mode'
+
+export type DirPickerLaunchChoice = {
+  terminal: TerminalMode
+  mode: Mode
+}
+
+export type DirPickerShowOpts = {
+  purpose?: DirPickerPurpose
+  defaultTerminal?: TerminalMode
+  defaultPaneMode?: Mode
+  onPick?: (dir: string, choice: DirPickerLaunchChoice) => void
+}
 
 function formatError(err: unknown): string {
   if (err instanceof Error) return err.message
@@ -19,6 +32,11 @@ export class DirPicker {
   readonly el: HTMLElement
   private dialog: HTMLElement
   private titleEl: HTMLElement
+  private launchBar: HTMLElement
+  private termPSBtn: HTMLButtonElement
+  private termWSLBtn: HTMLButtonElement
+  private kindAgyBtn: HTMLButtonElement
+  private kindPlainBtn: HTMLButtonElement
   private recentTab: HTMLButtonElement
   private addTab: HTMLButtonElement
   private recentPanel: HTMLElement
@@ -32,7 +50,9 @@ export class DirPicker {
 
   private mode: PickerMode = 'recent'
   private purpose: DirPickerPurpose = 'new'
-  private customPick: ((dir: string) => void) | null = null
+  private selectedTerminal: TerminalMode = 'powershell'
+  private selectedPaneMode: Mode = 'agy'
+  private customPick: ((dir: string, choice: DirPickerLaunchChoice) => void) | null = null
   private allItems: DirItem[] = []
   private filtered: DirItem[] = []
   private activeIndex = -1
@@ -42,7 +62,7 @@ export class DirPicker {
   open = false
 
   constructor(
-    private onPick: (dir: string) => void,
+    private onPick: (dir: string, choice: DirPickerLaunchChoice) => void,
     private onClose: () => void,
     private onOpen?: () => void,
   ) {
@@ -100,6 +120,40 @@ export class DirPicker {
     closeBtn.onclick = () => this.hide()
 
     head.append(title, tabs, closeBtn)
+
+    // Launch options bar (shown when creating a new pane)
+    this.launchBar = document.createElement('div')
+    this.launchBar.className = 'dir-picker-launch'
+
+    const termSeg = document.createElement('div')
+    termSeg.className = 'dir-picker-tabs dir-picker-seg'
+    this.termPSBtn = document.createElement('button')
+    this.termPSBtn.type = 'button'
+    this.termPSBtn.className = 'dir-picker-tab'
+    this.termPSBtn.textContent = 'PowerShell'
+    this.termPSBtn.onclick = () => this.setLaunchChoice('powershell', this.selectedPaneMode)
+    this.termWSLBtn = document.createElement('button')
+    this.termWSLBtn.type = 'button'
+    this.termWSLBtn.className = 'dir-picker-tab'
+    this.termWSLBtn.textContent = 'WSL'
+    this.termWSLBtn.onclick = () => this.setLaunchChoice('wsl', this.selectedPaneMode)
+    termSeg.append(this.termPSBtn, this.termWSLBtn)
+
+    const kindSeg = document.createElement('div')
+    kindSeg.className = 'dir-picker-tabs dir-picker-seg'
+    this.kindAgyBtn = document.createElement('button')
+    this.kindAgyBtn.type = 'button'
+    this.kindAgyBtn.className = 'dir-picker-tab'
+    this.kindAgyBtn.textContent = 'agy 会话'
+    this.kindAgyBtn.onclick = () => this.setLaunchChoice(this.selectedTerminal, 'agy')
+    this.kindPlainBtn = document.createElement('button')
+    this.kindPlainBtn.type = 'button'
+    this.kindPlainBtn.className = 'dir-picker-tab'
+    this.kindPlainBtn.textContent = plainTerminalLabel(this.selectedTerminal)
+    this.kindPlainBtn.onclick = () => this.setLaunchChoice(this.selectedTerminal, 'plain')
+    kindSeg.append(this.kindAgyBtn, this.kindPlainBtn)
+
+    this.launchBar.append(termSeg, kindSeg)
 
     // Recent panel
     this.recentPanel = document.createElement('div')
@@ -168,11 +222,11 @@ export class DirPicker {
     actions.append(this.browseBtn)
     this.addPanel.append(addRow, this.errorEl, actions)
 
-    this.dialog.append(head, this.recentPanel, this.addPanel)
+    this.dialog.append(head, this.launchBar, this.recentPanel, this.addPanel)
     this.el.append(this.dialog)
   }
 
-  toggle(opts?: { purpose?: DirPickerPurpose; onPick?: (dir: string) => void }) {
+  toggle(opts?: DirPickerShowOpts) {
     const nextPurpose = opts?.purpose ?? 'new'
     if (this.open && this.purpose === nextPurpose) {
       this.hide()
@@ -181,10 +235,14 @@ export class DirPicker {
     this.show('recent', opts)
   }
 
-  show(mode: PickerMode = 'recent', opts?: { purpose?: DirPickerPurpose; onPick?: (dir: string) => void }) {
+  show(mode: PickerMode = 'recent', opts?: DirPickerShowOpts) {
     const wasOpen = this.open
     this.purpose = opts?.purpose ?? 'new'
     this.customPick = opts?.onPick ?? null
+    if (opts?.defaultTerminal) this.selectedTerminal = opts.defaultTerminal
+    this.selectedPaneMode = opts?.defaultPaneMode ?? 'agy'
+    this.launchBar.classList.toggle('hidden', this.purpose !== 'new')
+    this.syncLaunchButtons()
     const labels = dirPickerLabels(this.purpose)
     this.titleEl.textContent = labels.title
     this.dialog.setAttribute('aria-label', labels.title)
@@ -196,6 +254,20 @@ export class DirPicker {
     this.filterInput.value = ''
     this.pathInput.value = ''
     this.setMode(mode)
+  }
+
+  private setLaunchChoice(terminal: TerminalMode, paneMode: Mode) {
+    this.selectedTerminal = terminal
+    this.selectedPaneMode = paneMode
+    this.syncLaunchButtons()
+  }
+
+  private syncLaunchButtons() {
+    this.termPSBtn.classList.toggle('active', this.selectedTerminal === 'powershell')
+    this.termWSLBtn.classList.toggle('active', this.selectedTerminal === 'wsl')
+    this.kindAgyBtn.classList.toggle('active', this.selectedPaneMode === 'agy')
+    this.kindPlainBtn.classList.toggle('active', this.selectedPaneMode === 'plain')
+    this.kindPlainBtn.textContent = plainTerminalLabel(this.selectedTerminal)
   }
 
   hide() {
@@ -399,8 +471,12 @@ export class DirPicker {
 
   private pickDir(dir: string) {
     const handler = this.customPick ?? this.onPick
+    const choice: DirPickerLaunchChoice = {
+      terminal: this.selectedTerminal,
+      mode: this.selectedPaneMode,
+    }
     this.hide()
-    handler(dir)
+    handler(dir, choice)
   }
 
   private async submitPath() {

@@ -18,6 +18,13 @@ var vscodePathEscaper = strings.NewReplacer(
 // ToWindows converts p into a cleaned Windows absolute path (using backslashes),
 // resolving relative paths against baseDir when provided.
 func ToWindows(baseDir, p string) (string, bool) {
+	return ToWindowsForTerminal(baseDir, p, true)
+}
+
+// ToWindowsForTerminal converts p into a cleaned Windows absolute path.
+// When allowWSL is false (e.g. native PowerShell mode), POSIX paths starting with "/"
+// are not translated to /mnt/... or \\wsl.localhost\AgentDeck\... UNC paths.
+func ToWindowsForTerminal(baseDir, p string, allowWSL bool) (string, bool) {
 	if p == "" || strings.IndexByte(p, 0) >= 0 {
 		return "", false
 	}
@@ -26,13 +33,16 @@ func ToWindows(baseDir, p string) (string, bool) {
 		if !ok {
 			return "", false
 		}
-		return toWindowsAbs(unwrapped)
+		return toWindowsAbs(unwrapped, allowWSL)
 	}
 	if hasOtherScheme(p) {
 		return "", false
 	}
-	if win, ok := toWindowsAbs(p); ok {
+	if win, ok := toWindowsAbs(p, allowWSL); ok {
 		return win, true
+	}
+	if strings.HasPrefix(p, "/") && !allowWSL {
+		return "", false
 	}
 	if strings.HasPrefix(p, `\`) || strings.Contains(p, ":") {
 		return "", false
@@ -40,7 +50,7 @@ func ToWindows(baseDir, p string) (string, bool) {
 	if baseDir == "" || strings.IndexByte(baseDir, 0) >= 0 {
 		return "", false
 	}
-	baseWin, ok := toWindowsBase(baseDir)
+	baseWin, ok := toWindowsBase(baseDir, allowWSL)
 	if !ok {
 		return "", false
 	}
@@ -72,25 +82,25 @@ func VSCodeURL(winPath string, line, col int) string {
 	return u
 }
 
-func toWindowsBase(baseDir string) (string, bool) {
+func toWindowsBase(baseDir string, allowWSL bool) (string, bool) {
 	if hasFileScheme(baseDir) {
 		unwrapped, ok := unwrapFileURL(baseDir)
 		if !ok {
 			return "", false
 		}
-		return toWindowsAbs(unwrapped)
+		return toWindowsAbs(unwrapped, allowWSL)
 	}
-	return toWindowsAbs(baseDir)
+	return toWindowsAbs(baseDir, allowWSL)
 }
 
-func toWindowsAbs(p string) (string, bool) {
+func toWindowsAbs(p string, allowWSL bool) (string, bool) {
 	if isWinDriveAbs(p) {
 		return cleanWinDrive(p), true
 	}
 	if strings.HasPrefix(p, `\\`) {
 		return cleanUNC(p)
 	}
-	if strings.HasPrefix(p, "/") {
+	if allowWSL && strings.HasPrefix(p, "/") {
 		cleaned := path.Clean(p)
 		if strings.HasPrefix(cleaned, "/mnt/") && len(cleaned) >= 6 && isAlpha(cleaned[5]) && (len(cleaned) == 6 || cleaned[6] == '/') {
 			drive := strings.ToUpper(cleaned[5:6]) + ":"

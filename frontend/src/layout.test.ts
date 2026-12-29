@@ -1,9 +1,28 @@
 import { describe, expect, test } from 'vitest'
-import { leaves, movePane, neighbor, removePane, setRatio, splitPane, type Node } from './layout'
+import { balance, insertPane, leaves, movePane, neighbor, rects, removePane, setRatio, splitPane, type Node } from './layout'
 
 const L = (id: string): Node => ({ kind: 'leaf', paneId: id })
 
 describe('layout', () => {
+  test('连续恢复五个任务时按窗口大小分配可读窗格', () => {
+    let root: Node | null = null
+    for (const id of ['a', 'b', 'c', 'd', 'e']) {
+      root = insertPane(root, id, 1200, 714, false, null, 'auto')
+    }
+    expect(leaves(root)).toEqual(['a', 'b', 'c', 'd', 'e'])
+    for (const { w, h } of rects(root, { x: 0, y: 0, w: 1200, h: 714 }).values()) {
+      expect(w).toBeGreaterThanOrEqual(399)
+      expect(h).toBeGreaterThanOrEqual(230)
+    }
+    expect(balance([], 800, 500)).toBeNull()
+  })
+
+  test('手动调整后仅在较大的窗格上分屏', () => {
+    const root = setRatio(splitPane(L('a'), 'a', 'b', 'row'), [], 0.7)
+    const next = insertPane(root, 'c', 1200, 700, true, 'b', 'auto')
+    expect(rects(next).get('b')).toEqual(rects(root).get('b'))
+    expect(leaves(next)).toEqual(['a', 'c', 'b'])
+  })
   test('首个格子成为根', () => {
     expect(splitPane(null, null, 'p1', 'row')).toEqual(L('p1'))
   })

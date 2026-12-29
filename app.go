@@ -26,6 +26,7 @@ import (
 	"superter/internal/psguard"
 	"superter/internal/shim"
 	"superter/internal/state"
+	"superter/internal/terminal"
 	"superter/internal/updater"
 	"superter/internal/usage"
 )
@@ -91,14 +92,19 @@ type pathCacheEntry struct {
 }
 
 type App struct {
-	ctx       context.Context
-	mgr       *pane.Manager
-	hist      *history.Store
-	statePath string
-	stMu      sync.Mutex
-	st        state.State
-	startErr  error
-	ready     chan struct{} // closed when startup finished; bindings wait on it
+	ctx            context.Context
+	mgr            *pane.Manager
+	hist           *history.Store
+	statePath      string
+	stMu           sync.Mutex
+	st             state.State
+	startErr       error
+	ready          chan struct{} // closed when startup finished; bindings wait on it
+	closeMu        sync.Mutex
+	closeGuard     bool
+	closeRequested time.Time
+	closeApproved  bool
+	plainBusy      map[string]bool // owned by the guard loop
 
 	emitFn             func(event string, payload any)
 	findGitDirFn       func(dir string) (string, error)
@@ -106,10 +112,10 @@ type App struct {
 	listWorktreesFn    func(dir string) (string, []gitinfo.Worktree, error)
 	updateTranscriptFn func(st *gitinfo.TranscriptState, convID, transcriptPath, mainRoot string, worktrees []gitinfo.Worktree) (string, error)
 	brainRoot          string
-	headRetryDelay  time.Duration
-	gitTimeout      time.Duration
-	gitMu           sync.Mutex
-	gitCache        map[string]gitCacheEntry
+	headRetryDelay     time.Duration
+	gitTimeout         time.Duration
+	gitMu              sync.Mutex
+	gitCache           map[string]gitCacheEntry
 
 	paneDirFn   func(paneID string) (string, bool)
 	statFn      func(winPath string) (os.FileInfo, error)
@@ -124,6 +130,10 @@ type App struct {
 	snapshotFn   func() ([]psguard.Proc, error)
 	cmdExe       string
 	realAgy      string
+	nativeAgy    string
+	backends     *terminal.Registry
+	psBackend    *terminal.PowerShellBackend
+	wslBackend   *terminal.WSLBackend
 	usageTimeout time.Duration
 	runUsageFn   func(ctx context.Context) ([]byte, error)
 	titleWorkDir string
@@ -142,6 +152,12 @@ type App struct {
 	quitFn              func()
 	prepareHlpFn        func(src, dst string) (string, error)
 	launchHlpFn         func(hlp, dst, staged string, pid int) error
+}
+
+// TerminalConfig describes the active default terminal mode and all registered backends for the UI.
+type TerminalConfig struct {
+	DefaultMode string                 `json:"defaultMode"`
+	Backends    []terminal.BackendInfo `json:"backends"`
 }
 
 type RestoreResult struct {
@@ -232,37 +248,85 @@ func (a *App) startup(ctx context.Context) {
 	a.hist = h
 	a.seedRecentDirs()
 
-	dataWSL, err := paths.WinToWSL(dataDir)
-	if err != nil {
-		a.startErr = fmt.Errorf("数据目录无法换算为 WSL 路径: %w", err)
-	}
-	logDirWSL := dataWSL + "/panes"
-	fallback := filepath.Join(os.Getenv("LOCALAPPDATA"), `agy\launch\agy.cmd`)
-	realAgy := shim.LocateAgy(os.Getenv("PATH"), shimDir, fallback, fileExists)
-	if _, err := shim.Install(shimDir, realAgy, logDirWSL); err != nil {
-		a.startErr = fmt.Errorf("写入 agy 垫片失败: %w", err)
-	}
-	var permHookWarn string
-	if _, err := perm.InstallHookScript(shimDir); err != nil {
-		permHookWarn = fmt.Sprintf("写入权限钩子脚本失败：%v", err)
-	} else if dataWSL != "" {
-		hookWSL := perm.HookScriptPathWSL(dataWSL + "/shim")
-		if _, err := perm.EnsureHooksConfig(defaultHooksJSON, hookWSL); err != nil {
-			permHookWarn = fmt.Sprintf("注册权限钩子配置失败：%v", err)
-		}
-	}
-
 	sysRoot := os.Getenv("SystemRoot")
 	if sysRoot == "" {
 		sysRoot = `C:\Windows`
 	}
 	a.cmdExe = filepath.Join(sysRoot, "System32", "cmd.exe")
+
+	var wslInitErr error
+	var logDirWSL string
+	dataWSL, err := paths.WinToWSL(dataDir)
+	if err != nil {
+		wslInitErr = fmt.Errorf("数据目录无法换算为 WSL 路径: %w", err)
+	} else {
+		logDirWSL = dataWSL + "/panes"
+	}
+	fallback := filepath.Join(os.Getenv("LOCALAPPDATA"), `agy\launch\agy.cmd`)
+	realAgy := shim.LocateAgy(os.Getenv("PATH"), shimDir, fallback, fileExists)
+	if wslInitErr == nil {
+		if _, err := shim.Install(shimDir, realAgy, logDirWSL); err != nil {
+			wslInitErr = fmt.Errorf("写入 agy 垫片失败: %w", err)
+		}
+	}
 	a.realAgy = realAgy
+
+	a.psBackend = terminal.NewPowerShell(terminal.PowerShellConfig{
+		PathEnv:         os.Getenv("PATH"),
+		LocalAppData:    os.Getenv("LOCALAPPDATA"),
+		UserProfile:     os.Getenv("USERPROFILE"),
+		ProgramFiles:    os.Getenv("ProgramFiles"),
+		ProgramFilesX86: os.Getenv("ProgramFiles(x86)"),
+		SystemRoot:      sysRoot,
+		SkipDir:         shimDir,
+		Exists:          fileExists,
+		KillTree:        killProcessTree,
+	})
+	a.nativeAgy = a.psBackend.AgyPath()
+	a.wslBackend = terminal.NewWSL(terminal.WSLConfig{
+		CmdExe:       a.cmdExe,
+		ShimDir:      shimDir,
+		LogDirWSL:    logDirWSL,
+		HistoryJSONL: historyJSONL,
+		BrainRoot:    defaultBrainRoot,
+		RealAgyCmd:   realAgy,
+		InitErr:      wslInitErr,
+		Exists:       fileExists,
+		KillInWSL:    func(p string) error { return killInWSL(sysRoot, wslDistro, p) },
+	})
+	a.backends = terminal.NewRegistry(terminal.KindPowerShell, a.psBackend, a.wslBackend)
+
+	var permHookWarn string
+	wslReady := a.wslBackend.Info().AgyReady
+	if wslReady {
+		if _, err := perm.InstallHookScript(shimDir); err != nil {
+			permHookWarn = fmt.Sprintf("写入权限钩子脚本失败：%v", err)
+		} else {
+			hookWSL := perm.HookScriptPathWSL(dataWSL + "/shim")
+			if _, err := perm.EnsureHooksConfig(defaultHooksJSON, hookWSL); err != nil {
+				permHookWarn = fmt.Sprintf("注册权限钩子配置失败：%v", err)
+			}
+		}
+	}
+
+	a.stMu.Lock()
+	savedMode := a.st.TerminalMode
+	a.stMu.Unlock()
+	defaultKind := terminal.ResolveDefaultKind(
+		savedMode,
+		a.backends,
+		a.psBackend.Info().AgyReady,
+		wslReady,
+	)
+	_ = a.backends.SetDefault(defaultKind)
+
 	a.mgr = pane.New(pane.Deps{
 		Start:        ptyStart,
 		History:      h,
 		Events:       emitter{a},
 		Now:          time.Now,
+		Backends:     a.backends,
+		HasProcess:   a.hasProcessForPID,
 		KillInWSL:    func(p string) error { return killInWSL(sysRoot, wslDistro, p) },
 		HasWSL:       a.hasWSLForPID,
 		CmdExe:       a.cmdExe,
@@ -311,17 +375,27 @@ func (a *App) initAutoTitle() {
 				out = append(out, autotitle.Candidate{
 					PaneID:         c.PaneID,
 					ConvID:         c.ConvID,
+					Terminal:       c.Terminal,
 					AutoTitleCount: c.AutoTitleCount,
 				})
 			}
 			return out
 		},
 		TranscriptPath: a.transcriptPath,
+		TranscriptPathFor: func(c autotitle.Candidate) string {
+			return a.transcriptPathFor(terminal.NormalizeKind(c.Terminal), c.ConvID)
+		},
 		Summarize: func(ctx context.Context, prompt string) ([]byte, error) {
 			if a.runTitleFn != nil {
 				return a.runTitleFn(ctx, prompt)
 			}
-			return runAgyTitle(ctx, a.cmdExe, a.realAgy, a.titleWorkDir, prompt)
+			return a.runAgyTitleFor(ctx, "", prompt)
+		},
+		SummarizeFor: func(ctx context.Context, c autotitle.Candidate, prompt string) ([]byte, error) {
+			if a.runTitleFn != nil {
+				return a.runTitleFn(ctx, prompt)
+			}
+			return a.runAgyTitleFor(ctx, terminal.NormalizeKind(c.Terminal), prompt)
 		},
 		Apply: func(paneID, convID, title string, turnCount int) bool {
 			if a.mgr == nil {
@@ -372,11 +446,15 @@ func (a *App) snapshotProcs() ([]psguard.Proc, error) {
 }
 
 func (a *App) hasWSLForPID(pid uint32) (bool, bool) {
+	return a.hasProcessForPID(pid, []string{"wsl.exe"})
+}
+
+func (a *App) hasProcessForPID(pid uint32, exeNames []string) (bool, bool) {
 	procs, err := a.snapshotProcs()
 	if err != nil || len(procs) == 0 {
 		return false, false
 	}
-	return psguard.HasDescendant(procs, []uint32{pid}, "wsl.exe")[pid], true
+	return psguard.HasAnyDescendant(procs, []uint32{pid}, exeNames)[pid], true
 }
 
 func (a *App) guard() {
@@ -397,28 +475,72 @@ func (a *App) guardOnce(reported map[uint32]bool) {
 	if a.mgr == nil {
 		return
 	}
-	pids := a.mgr.PIDs()
-	if len(pids) == 0 {
+	tracked := a.mgr.TrackedPanes()
+	if len(tracked) == 0 {
+		a.plainBusy = nil
 		return
 	}
 	procs, err := a.snapshotProcs()
 	snapshotOK := err == nil && len(procs) > 0
 	if snapshotOK {
-		roots := make([]uint32, 0, len(pids))
-		for pid := range pids {
-			roots = append(roots, pid)
-		}
-		for root, bad := range psguard.FindForbidden(procs, roots) {
-			for _, p := range bad {
-				if reported[p.PID] {
-					continue
-				}
-				reported[p.PID] = true
-				a.alert(pids[root], fmt.Sprintf("检测到 PowerShell 进程被启动：%s (PID %d)", p.Exe, p.PID))
+		pidToPane := make(map[uint32]string, len(tracked))
+		guardRoots := make([]uint32, 0, len(tracked))
+		for _, tp := range tracked {
+			pidToPane[tp.PID] = tp.PaneID
+			if tp.GuardPowerShell {
+				guardRoots = append(guardRoots, tp.PID)
 			}
 		}
-		hasWSL := psguard.HasDescendant(procs, roots, "wsl.exe")
-		a.mgr.UpdateAgyLiveness(hasWSL, true)
+		// A silent external command can still be running in a plain shell.
+		busy := make(map[string]bool)
+		for _, proc := range procs {
+			id, child := pidToPane[proc.PPID]
+			if child && !strings.EqualFold(proc.Exe, "conhost.exe") && !strings.EqualFold(proc.Exe, "OpenConsole.exe") {
+				busy[id] = true
+			}
+		}
+		for _, tp := range tracked {
+			if tp.Mode == string(pane.ModePlain) && busy[tp.PaneID] != a.plainBusy[tp.PaneID] {
+				a.emit("pane:command-running", map[string]any{"id": tp.PaneID, "running": busy[tp.PaneID]})
+			}
+		}
+		a.plainBusy = busy
+		if len(guardRoots) > 0 {
+			for root, bad := range psguard.FindForbidden(procs, guardRoots) {
+				for _, p := range bad {
+					if reported[p.PID] {
+						continue
+					}
+					reported[p.PID] = true
+					a.alert(pidToPane[root], fmt.Sprintf("检测到 PowerShell 进程被启动：%s (PID %d)", p.Exe, p.PID))
+				}
+			}
+		}
+
+		// Group open agy panes by their mode-specific process names so one snapshot checks all modes.
+		groups := map[string]struct {
+			names []string
+			roots []uint32
+		}{}
+		for _, tp := range tracked {
+			if tp.Mode != string(pane.ModeAgy) || len(tp.AgyProcessNames) == 0 {
+				continue
+			}
+			key := strings.ToLower(strings.Join(tp.AgyProcessNames, "\x00"))
+			g := groups[key]
+			g.names = tp.AgyProcessNames
+			g.roots = append(g.roots, tp.PID)
+			groups[key] = g
+		}
+		hasAgy := make(map[uint32]bool, len(tracked))
+		for _, g := range groups {
+			for pid, alive := range psguard.HasAnyDescendant(procs, g.roots, g.names) {
+				if alive {
+					hasAgy[pid] = true
+				}
+			}
+		}
+		a.mgr.UpdateAgyLiveness(hasAgy, true)
 		return
 	}
 	a.mgr.UpdateAgyLiveness(nil, false)
@@ -426,10 +548,57 @@ func (a *App) guardOnce(reported map[uint32]bool) {
 
 func (a *App) beforeClose(ctx context.Context) bool {
 	a.wait()
+	a.closeMu.Lock()
+	if a.closeGuard && !a.closeApproved {
+		if a.closeRequested.IsZero() {
+			a.closeRequested = time.Now()
+			a.closeMu.Unlock()
+			a.emit("app:closing", nil)
+			return true
+		}
+		// A second close after an unresponsive WebView still offers a way out.
+		pending := time.Since(a.closeRequested) < 10*time.Second
+		a.closeMu.Unlock()
+		if pending {
+			return true
+		}
+		choice, err := runtime.MessageDialog(ctx, runtime.MessageDialogOptions{
+			Type: runtime.QuestionDialog, Title: "退出 superTer",
+			Message: "还有未完成的关闭请求。强制退出会中断所有终端，是否继续？",
+			Buttons: []string{"Yes", "No"}, DefaultButton: "No", CancelButton: "No",
+		})
+		if err != nil || choice != "Yes" {
+			a.ResolveClose(false)
+			return true
+		}
+	} else {
+		a.closeMu.Unlock()
+	}
 	if a.mgr != nil {
 		a.mgr.CloseAll()
 	}
 	return false
+}
+
+// EnableCloseGuard is called only after the frontend has installed its save handler.
+func (a *App) EnableCloseGuard() {
+	a.closeMu.Lock()
+	defer a.closeMu.Unlock()
+	a.closeGuard = true
+}
+
+func (a *App) ResolveClose(approve bool) {
+	a.closeMu.Lock()
+	if a.closeRequested.IsZero() {
+		a.closeMu.Unlock()
+		return
+	}
+	a.closeRequested = time.Time{}
+	a.closeApproved = approve
+	a.closeMu.Unlock()
+	if approve {
+		runtime.Quit(a.ctx)
+	}
 }
 
 func fileExists(p string) bool {
@@ -492,6 +661,11 @@ func (a *App) recordDir(dir string) {
 }
 
 func (a *App) CreatePane(dir string, mode string, cols, rows int) (pane.Info, error) {
+	return a.CreatePaneWithTerminal(dir, mode, "", cols, rows)
+}
+
+// CreatePaneWithTerminal creates a new pane using the requested terminal mode ("powershell", "wsl", or "" for default).
+func (a *App) CreatePaneWithTerminal(dir string, mode string, terminalMode string, cols, rows int) (pane.Info, error) {
 	a.wait()
 	dir = state.CleanDir(dir)
 	if dir == "" {
@@ -500,11 +674,57 @@ func (a *App) CreatePane(dir string, mode string, cols, rows int) (pane.Info, er
 	if st, err := os.Stat(dir); dir == "" || err != nil || !st.IsDir() {
 		dir = os.Getenv("USERPROFILE")
 	}
-	info, err := a.mgr.Create(dir, pane.Mode(mode), cols, rows)
+	var kind terminal.Kind
+	if strings.TrimSpace(terminalMode) != "" {
+		kind = terminal.NormalizeKind(terminalMode)
+		if kind == "" {
+			return pane.Info{}, fmt.Errorf("%w：%s", terminal.ErrUnknownTerminal, terminalMode)
+		}
+	}
+	info, err := a.mgr.CreateWithTerminal(dir, pane.Mode(mode), kind, cols, rows)
 	if err == nil {
 		a.recordDir(dir)
 	}
 	return info, err
+}
+
+// GetTerminalConfig returns the active default terminal mode and metadata for all registered backends.
+func (a *App) GetTerminalConfig() TerminalConfig {
+	a.wait()
+	if a.backends == nil {
+		return TerminalConfig{DefaultMode: string(terminal.KindWSL), Backends: []terminal.BackendInfo{}}
+	}
+	return TerminalConfig{
+		DefaultMode: string(a.backends.DefaultKind()),
+		Backends:    a.backends.List(),
+	}
+}
+
+// SetDefaultTerminalMode updates and persists the default terminal mode for new panes.
+func (a *App) SetDefaultTerminalMode(mode string) (TerminalConfig, error) {
+	a.wait()
+	kind := terminal.NormalizeKind(mode)
+	if kind == "" {
+		return TerminalConfig{}, fmt.Errorf("%w：%s", terminal.ErrUnknownTerminal, mode)
+	}
+	if a.backends == nil {
+		return TerminalConfig{}, terminal.ErrUnknownTerminal
+	}
+	if err := a.backends.SetDefault(kind); err != nil {
+		return TerminalConfig{}, err
+	}
+	a.stMu.Lock()
+	next := a.st
+	next.TerminalMode = string(kind)
+	if a.statePath != "" {
+		if err := state.Save(a.statePath, next); err != nil {
+			a.stMu.Unlock()
+			return TerminalConfig{}, err
+		}
+	}
+	a.st = next
+	a.stMu.Unlock()
+	return a.GetTerminalConfig(), nil
 }
 
 func (a *App) RestoreFromHistory(key string, cols, rows int) (RestoreResult, error) {
@@ -556,6 +776,24 @@ func (a *App) ResumePane(id string, cols, rows int, force bool) (ResumeResult, e
 
 // GetUsage queries `agy usage --json` in the background without opening or interrupting any conversation.
 func (a *App) GetUsage() (usage.Report, error) {
+	return a.getUsage("")
+}
+
+// GetPaneUsage must never fall back to credentials from a different backend.
+func (a *App) GetPaneUsage(id string) (usage.Report, error) {
+	a.wait()
+	p, ok := a.lookupPane(id)
+	if !ok {
+		return usage.Report{}, pane.ErrNoSuchPane
+	}
+	kind := terminal.NormalizeKind(p.Terminal)
+	if kind == "" {
+		kind = terminal.KindWSL
+	}
+	return a.getUsage(kind)
+}
+
+func (a *App) getUsage(kind terminal.Kind) (usage.Report, error) {
 	a.wait()
 	timeout := a.usageTimeout
 	if timeout <= 0 {
@@ -572,8 +810,14 @@ func (a *App) GetUsage() (usage.Report, error) {
 	var err error
 	if a.runUsageFn != nil {
 		raw, err = a.runUsageFn(ctx)
-	} else {
+	} else if kind == terminal.KindPowerShell {
+		raw, err = runNativeAgyUsage(ctx, a.resolveNativeAgyExe())
+	} else if kind == terminal.KindWSL {
 		raw, err = runAgyUsage(ctx, a.cmdExe, a.realAgy)
+	} else if kind != "" {
+		return usage.Report{}, errors.New("当前终端暂不支持用量查询")
+	} else {
+		raw, err = a.runAgyUsageAuto(ctx)
 	}
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -861,7 +1105,7 @@ func (a *App) ListGitWorktrees(paneID string) (GitWorktreeList, error) {
 		detected := tracker.DetectedGitDir
 		if mode == "auto" && hasLinkedWorktrees(items) && p.Mode == string(pane.ModeAgy) && strings.TrimSpace(p.ConvID) != "" {
 			mainRoot := mainWorktreePath(items)
-			if d, _ := a.updateTranscript(&tracker, p.ConvID, a.transcriptPath(p.ConvID), mainRoot, items); d != "" || tracker.DetectedGitDir == "" {
+			if d, _ := a.updateTranscript(&tracker, p.ConvID, a.transcriptPathFor(terminal.NormalizeKind(p.Terminal), p.ConvID), mainRoot, items); d != "" || tracker.DetectedGitDir == "" {
 				detected = tracker.DetectedGitDir
 			}
 		}
@@ -1130,7 +1374,7 @@ func (a *App) refreshPaneGit(p pane.Info, explicit bool) {
 		hasLinked := hasLinkedWorktrees(items)
 		if mode == "auto" && hasLinked && p.Mode == string(pane.ModeAgy) && strings.TrimSpace(p.ConvID) != "" {
 			mainRoot := mainWorktreePath(items)
-			_, _ = a.updateTranscript(&tracker, p.ConvID, a.transcriptPath(p.ConvID), mainRoot, items)
+			_, _ = a.updateTranscript(&tracker, p.ConvID, a.transcriptPathFor(terminal.NormalizeKind(p.Terminal), p.ConvID), mainRoot, items)
 		}
 
 		activeGitDir, effectiveMode, effectivePinned := resolveActiveWorktree(startupGitDir, items, mode, pinnedGitDir, tracker.DetectedGitDir)
@@ -1259,7 +1503,16 @@ func (a *App) updateTranscript(st *gitinfo.TranscriptState, convID, transcriptPa
 }
 
 func (a *App) transcriptPath(convID string) string {
+	return a.transcriptPathFor("", convID)
+}
+
+func (a *App) transcriptPathFor(termKind terminal.Kind, convID string) string {
 	root := a.brainRoot
+	if root == "" && a.backends != nil && termKind != "" {
+		if b, ok := a.backends.Get(termKind); ok {
+			root = b.BrainRoot()
+		}
+	}
 	if root == "" {
 		root = defaultBrainRoot
 	}
@@ -1267,6 +1520,59 @@ func (a *App) transcriptPath(convID string) string {
 		return paths.JoinWin(root, convID, ".system_generated", "logs", "transcript.jsonl")
 	}
 	return filepath.Join(root, convID, ".system_generated", "logs", "transcript.jsonl")
+}
+
+func (a *App) resolveNativeAgyExe() string {
+	if a.psBackend != nil {
+		if p := a.psBackend.AgyPath(); p != "" {
+			return p
+		}
+	}
+	return strings.TrimSpace(a.nativeAgy)
+}
+
+func (a *App) runAgyUsageAuto(ctx context.Context) ([]byte, error) {
+	preferNative := a.backends != nil && a.backends.DefaultKind() == terminal.KindPowerShell
+	nativeExe := a.resolveNativeAgyExe()
+	hasWSL := strings.TrimSpace(a.realAgy) != "" && fileExists(a.realAgy)
+	if preferNative {
+		if nativeExe != "" {
+			return runNativeAgyUsage(ctx, nativeExe)
+		}
+		if hasWSL {
+			return runAgyUsage(ctx, a.cmdExe, a.realAgy)
+		}
+		return nil, errors.New(terminal.MissingAgyExeMessage(os.Getenv("LOCALAPPDATA")))
+	}
+	if hasWSL {
+		return runAgyUsage(ctx, a.cmdExe, a.realAgy)
+	}
+	if nativeExe != "" {
+		return runNativeAgyUsage(ctx, nativeExe)
+	}
+	return runAgyUsage(ctx, a.cmdExe, a.realAgy)
+}
+
+func (a *App) runAgyTitleFor(ctx context.Context, termKind terminal.Kind, prompt string) ([]byte, error) {
+	nativeExe := a.resolveNativeAgyExe()
+	hasWSL := strings.TrimSpace(a.realAgy) != "" && fileExists(a.realAgy)
+	preferNative := termKind == terminal.KindPowerShell || (termKind == "" && a.backends != nil && a.backends.DefaultKind() == terminal.KindPowerShell)
+	if preferNative {
+		if nativeExe != "" {
+			return runNativeAgyTitle(ctx, nativeExe, a.titleWorkDir, prompt)
+		}
+		if hasWSL {
+			return runAgyTitle(ctx, a.cmdExe, a.realAgy, a.titleWorkDir, prompt)
+		}
+		return nil, errors.New("未找到原生 agy.exe")
+	}
+	if hasWSL {
+		return runAgyTitle(ctx, a.cmdExe, a.realAgy, a.titleWorkDir, prompt)
+	}
+	if nativeExe != "" {
+		return runNativeAgyTitle(ctx, nativeExe, a.titleWorkDir, prompt)
+	}
+	return runAgyTitle(ctx, a.cmdExe, a.realAgy, a.titleWorkDir, prompt)
 }
 
 func (a *App) lookupPane(paneID string) (pane.Info, bool) {
@@ -1382,8 +1688,9 @@ func (a *App) ResolvePaths(paneID string, candidates []string) []string {
 		return out
 	}
 
+	allowWSL := a.paneUsesWSLPaths(paneID)
 	for i, cand := range candidates {
-		winPath, ok := filelink.ToWindows(baseDir, cand)
+		winPath, ok := filelink.ToWindowsForTerminal(baseDir, cand, allowWSL)
 		if !ok {
 			continue
 		}
@@ -1517,9 +1824,33 @@ func (a *App) SaveClipboardImage(mimeType, dataBase64 string) (clipimg.SavedImag
 	}
 	toWSL := a.clipToWSLFn
 	if toWSL == nil {
-		toWSL = paths.WinToWSL
+		toWSL = func(p string) (string, error) {
+			wsl, err := paths.WinToWSL(p)
+			if err != nil {
+				if a.backends != nil && a.backends.DefaultKind() != terminal.KindWSL {
+					return "", nil
+				}
+				return "", err
+			}
+			return wsl, nil
+		}
 	}
 	return clipimg.Save(dir, mimeType, dataBase64, a.now, toWSL)
+}
+
+func (a *App) paneUsesWSLPaths(paneID string) bool {
+	if p, ok := a.lookupPane(paneID); ok {
+		kind := terminal.NormalizeKind(p.Terminal)
+		if kind != "" && a.backends != nil {
+			if b, found := a.backends.Get(kind); found {
+				return b.UsesWSLPaths()
+			}
+		}
+		if kind == terminal.KindPowerShell || kind == terminal.KindMacOS {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *App) now() time.Time {

@@ -67,5 +67,16 @@ describe('formatDropped', () => {
   test('returns empty string for empty array', () => {
     expect(formatDropped([], 'agy')).toBe('')
     expect(formatDropped([], 'plain')).toBe('')
+    expect(formatDropped([], 'agy', 'powershell')).toBe('')
+  })
+
+  test('keeps native Windows paths without /mnt conversion in PowerShell mode', () => {
+    expect(formatDropped(['D:\\project\\a.go'], 'agy', 'powershell')).toBe('D:\\project\\a.go ')
+    expect(formatDropped(['D:\\我的 项目\\a (1).md'], 'agy', 'powershell')).toBe('"D:\\我的 项目\\a (1).md" ')
+    expect(formatDropped(['D:\\我的 项目\\a (1).md'], 'plain', 'powershell')).toBe("'D:\\我的 项目\\a (1).md' ")
+    expect(formatDropped(["C:\\it's\\$var\\a.txt"], 'plain', 'powershell')).toBe("'C:\\it''s\\$var\\a.txt' ")
+    expect(formatDropped(['\\\\wsl.localhost\\AgentDeck\\home\\a.txt'], 'agy', 'powershell')).toBe(
+      '\\\\wsl.localhost\\AgentDeck\\home\\a.txt ',
+    )
   })
 })

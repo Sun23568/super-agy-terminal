@@ -18,6 +18,7 @@ const (
 type Candidate struct {
 	PaneID         string
 	ConvID         string
+	Terminal       string
 	AutoTitleCount int
 }
 
@@ -26,15 +27,17 @@ type Summarizer func(ctx context.Context, prompt string) ([]byte, error)
 
 // SchedulerConfig injects pane discovery, transcript resolution, summarization, and title application hooks.
 type SchedulerConfig struct {
-	Candidates       func() []Candidate
-	TranscriptPath   func(convID string) string
-	Summarize        Summarizer
-	Apply            func(paneID, convID, title string, turnCount int) bool
-	Now              func() time.Time
-	ReadTimeout      time.Duration
-	SummarizeTimeout time.Duration
-	RetryBackoff     time.Duration
-	MaxConcurrent    int
+	Candidates        func() []Candidate
+	TranscriptPath    func(convID string) string
+	TranscriptPathFor func(cand Candidate) string
+	Summarize         Summarizer
+	SummarizeFor      func(ctx context.Context, cand Candidate, prompt string) ([]byte, error)
+	Apply             func(paneID, convID, title string, turnCount int) bool
+	Now               func() time.Time
+	ReadTimeout       time.Duration
+	SummarizeTimeout  time.Duration
+	RetryBackoff      time.Duration
+	MaxConcurrent     int
 }
 
 type paneState struct {
@@ -162,7 +165,7 @@ func (s *Scheduler) cancelAll() {
 
 // Step performs one pass over all current candidates, scanning transcripts and dispatching bounded summary workers.
 func (s *Scheduler) Step(ctx context.Context) {
-	if s == nil || s.cfg.Candidates == nil || s.cfg.TranscriptPath == nil || s.cfg.Summarize == nil || s.cfg.Apply == nil {
+	if s == nil || s.cfg.Candidates == nil || (s.cfg.TranscriptPath == nil && s.cfg.TranscriptPathFor == nil) || (s.cfg.Summarize == nil && s.cfg.SummarizeFor == nil) || s.cfg.Apply == nil {
 		return
 	}
 	if ctx == nil {
@@ -226,7 +229,12 @@ func (s *Scheduler) stepCandidate(ctx context.Context, cand Candidate) {
 	scanCopy := cloneScanState(ps.scan)
 	s.mu.Unlock()
 
-	transcriptPath := s.cfg.TranscriptPath(convID)
+	var transcriptPath string
+	if s.cfg.TranscriptPathFor != nil {
+		transcriptPath = s.cfg.TranscriptPathFor(cand)
+	} else {
+		transcriptPath = s.cfg.TranscriptPath(convID)
+	}
 	turns, okScan := s.scanWithTimeout(&scanCopy, convID, transcriptPath)
 	if !okScan {
 		return
@@ -269,26 +277,34 @@ func (s *Scheduler) stepCandidate(ctx context.Context, cand Candidate) {
 	s.mu.Unlock()
 
 	prompt := BuildPrompt(turns)
-	go s.runWorker(ctx, reqCtx, cancel, cand.PaneID, convID, cur, gen, turnCount, prompt)
+	go s.runWorker(ctx, reqCtx, cancel, cand, convID, cur, gen, turnCount, prompt)
 }
 
 func (s *Scheduler) runWorker(
 	parentCtx context.Context,
 	reqCtx context.Context,
 	cancel context.CancelFunc,
-	paneID, convID string,
+	cand Candidate,
+	convID string,
 	ps *paneState,
 	gen uint64,
 	turnCount int,
 	prompt string,
 ) {
+	paneID := cand.PaneID
 	defer func() {
 		cancel()
 		<-s.sem
 		s.Notify()
 	}()
 
-	raw, err := s.cfg.Summarize(reqCtx, prompt)
+	var raw []byte
+	var err error
+	if s.cfg.SummarizeFor != nil {
+		raw, err = s.cfg.SummarizeFor(reqCtx, cand, prompt)
+	} else {
+		raw, err = s.cfg.Summarize(reqCtx, prompt)
+	}
 	if err == nil && reqCtx.Err() != nil {
 		err = reqCtx.Err()
 	}

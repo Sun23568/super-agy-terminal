@@ -1,4 +1,8 @@
 export type Action =
+  | 'tasks'
+  | 'nextPending'
+  | 'balance'
+  | 'undoClose'
   | 'splitRight'
   | 'splitDown'
   | 'newPlain'
@@ -33,6 +37,10 @@ export function isModalAllowedAction(a: Action): boolean {
 export function actionFor(e: KeyboardEvent): Action | null {
   if (!e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey) return null
   switch (e.code) {
+    case 'KeyB': return 'tasks'
+    case 'KeyJ': return 'nextPending'
+    case 'KeyL': return 'balance'
+    case 'KeyT': return 'undoClose'
     case 'KeyD': return 'splitRight'
     case 'KeyE': return 'splitDown'
     case 'KeyN': return 'newPlain'

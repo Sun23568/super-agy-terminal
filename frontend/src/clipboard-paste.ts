@@ -1,4 +1,4 @@
-import type { Mode, SavedClipboardImage } from './api'
+import type { Mode, SavedClipboardImage, TerminalMode } from './api'
 import { formatDropped } from './drop-paths'
 
 export const MAX_CLIPBOARD_IMAGE_BYTES = 20 * 1024 * 1024
@@ -32,6 +32,7 @@ export type ClipboardReadResult =
 
 export type PastePaneTarget = {
   mode: Mode
+  terminal?: TerminalMode
   term: { paste: (text: string) => void }
 }
 
@@ -56,9 +57,20 @@ export function formatAgyImagePath(wslPath: string): string {
   return `${quotePosix(wslPath)}${AGY_IMAGE_PASTE_SUFFIX}`
 }
 
-export function formatClipboardImageForMode(saved: SavedClipboardImage, mode: Mode): string {
+export function formatClipboardImageForMode(
+  saved: SavedClipboardImage,
+  mode: Mode,
+  terminal: TerminalMode = 'wsl',
+): string {
+  if (terminal === 'powershell') {
+    if (mode === 'agy') return formatDropped([saved.winPath], 'agy', 'powershell').trimEnd()
+    return formatDropped([saved.winPath], 'plain', 'powershell')
+  }
+  if (terminal === 'macos') {
+    return `${quotePosix(saved.winPath)}${mode === 'agy' ? AGY_IMAGE_PASTE_SUFFIX : ' '}`
+  }
   if (mode === 'agy') return formatAgyImagePath(saved.wslPath)
-  return formatDropped([saved.winPath], 'plain')
+  return formatDropped([saved.winPath], 'plain', 'wsl')
 }
 
 export async function blobToBase64(blob: Blob): Promise<string> {
@@ -142,5 +154,5 @@ export async function pasteClipboardToPane(opts: PasteToPaneOptions): Promise<vo
 
   const target = opts.getPane(targetId)
   if (!target) return
-  target.term.paste(formatClipboardImageForMode(saved, target.mode))
+  target.term.paste(formatClipboardImageForMode(saved, target.mode, target.terminal ?? 'wsl'))
 }

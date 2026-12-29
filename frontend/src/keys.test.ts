@@ -42,6 +42,10 @@ function key(code: string): KeyboardEvent {
 
 describe('actionFor new shortcuts', () => {
   test.each<[string, Action]>([
+    ['KeyB', 'tasks'],
+    ['KeyJ', 'nextPending'],
+    ['KeyL', 'balance'],
+    ['KeyT', 'undoClose'],
     ['KeyP', 'palette'],
     ['KeyI', 'composer'],
     ['Comma', 'openSettings'],

@@ -8,6 +8,18 @@ import {
   toggleGroupKey,
   type HistoryGroup,
 } from './history-groups'
+import { normalizeTerminalMode, terminalBadge, terminalModeLabel } from './terminal-mode'
+import { readLocal, saveDraft, saveLocal, sessionKey } from './workspace'
+
+function recentTime(record: HistoryRecord): string {
+  const time = Date.parse(record.closedAt) || Date.parse(record.createdAt)
+  if (!Number.isFinite(time) || time <= 0) return ''
+  const minutes = Math.max(0, Math.floor((Date.now() - time) / 60000))
+  if (minutes < 1) return '刚刚'
+  if (minutes < 60) return minutes + ' 分钟前'
+  if (minutes < 1440) return Math.floor(minutes / 60) + ' 小时前'
+  return new Date(time).toLocaleDateString('zh-CN')
+}
 
 function formatError(err: unknown): string {
   if (err instanceof Error) return err.message
@@ -26,13 +38,18 @@ export class HistoryPanel {
   private loadedCounts = new Map<string, number>()
   private searchLoadedCounts = new Map<string, number>()
   private deleting = false
+  private favorites = new Set<string>()
+  private onlyFavorites = false
   open = false
 
   constructor(
     private onPick: (rec: HistoryRecord) => void,
     private onClose: () => void,
     private onError?: (msg: string) => void,
+    private isOpen: (r: HistoryRecord) => boolean = () => false,
   ) {
+    const stored = readLocal('favorites')
+    if (Array.isArray(stored)) this.favorites = new Set(stored.filter(k => typeof k === 'string'))
     this.el = document.createElement('aside')
     this.el.className = 'history hidden'
     const head = document.createElement('div')
@@ -43,9 +60,20 @@ export class HistoryPanel {
     closeBtn.textContent = '×'
     closeBtn.title = '收起 (Esc)'
     closeBtn.onclick = () => this.hide()
-    head.append(title, closeBtn)
+    const favorites = document.createElement('button')
+    favorites.className = 'history-filter'
+    favorites.textContent = '★ 只看收藏'
+    favorites.setAttribute('aria-pressed', 'false')
+    favorites.onclick = () => {
+      this.onlyFavorites = !this.onlyFavorites
+      favorites.setAttribute('aria-pressed', String(this.onlyFavorites))
+      this.searchCollapsed.clear()
+      this.list.scrollTop = 0
+      this.renderList()
+    }
+    head.append(title, favorites, closeBtn)
     this.input = document.createElement('input')
-    this.input.placeholder = '按名字搜索…'
+    this.input.placeholder = '搜索名称或目录…'
     this.input.addEventListener('input', () => {
       this.searchCollapsed.clear()
       this.searchLoadedCounts.clear()
@@ -90,25 +118,31 @@ export class HistoryPanel {
 
   async refresh() {
     const seq = ++this.reqSeq
-    const recs = (await api.listHistory(this.input.value)) || []
-    if (seq !== this.reqSeq) return
-    this.lastRecords = recs
-    this.renderList()
+    try {
+      const recs = (await api.listHistory(this.input.value)) || []
+      if (seq !== this.reqSeq) return
+      this.lastRecords = recs
+      this.renderList()
+    } catch (err) {
+      if (seq === this.reqSeq) this.onError?.('读取历史失败：' + formatError(err))
+    }
   }
 
   private renderList() {
     const prevScrollTop = this.list.scrollTop
     this.list.replaceChildren()
-    const isSearching = this.input.value.trim().length > 0
-    if (this.lastRecords.length === 0) {
+    const isSearching = this.onlyFavorites || this.input.value.trim().length > 0
+    const records = this.onlyFavorites ? this.lastRecords.filter(r => this.favorites.has(r.key)) : this.lastRecords
+    if (records.length === 0) {
       const empty = document.createElement('div')
       empty.className = 'history-empty'
-      empty.textContent = isSearching ? '没有匹配的窗口' : '还没有关闭过的窗口'
+      empty.textContent = this.onlyFavorites ? '没有匹配的收藏' : isSearching ? '没有匹配的窗口' : '还没有历史对话'
       this.list.append(empty)
       return
     }
-    const groups = groupHistoryByDir(this.lastRecords)
+    const groups = groupHistoryByDir(records)
     for (const g of groups) {
+      g.records.sort((a, b) => Number(this.favorites.has(b.key)) - Number(this.favorites.has(a.key)))
       this.list.append(this.group(g, isSearching))
     }
     this.list.scrollTop = prevScrollTop
@@ -216,6 +250,7 @@ export class HistoryPanel {
         this.expanded.delete(g.key)
         this.loadedCounts.delete(g.key)
       }
+      this.forget(g.records)
       await this.refresh()
     } catch (err) {
       this.onError?.(`删除失败：${formatError(err)}`)
@@ -231,6 +266,7 @@ export class HistoryPanel {
     this.deleting = true
     try {
       await api.deleteHistory(r.key)
+      this.forget([r])
       await this.refresh()
     } catch (err) {
       this.onError?.(`删除失败：${formatError(err)}`)
@@ -239,12 +275,25 @@ export class HistoryPanel {
     }
   }
 
+  private forget(records: HistoryRecord[]) {
+    for (const r of records) {
+      this.favorites.delete(r.key)
+      if (r.convId && !this.isOpen(r)) saveDraft(sessionKey({ ...r, id: r.paneId }), null)
+    }
+    saveLocal('favorites', [...this.favorites])
+  }
+
   private item(r: HistoryRecord) {
     const row = document.createElement('div')
     row.className = 'history-item'
     const bar = document.createElement('div')
     bar.className = 'history-bar'
     bar.style.background = r.color
+    const termMode = normalizeTerminalMode(r.terminal)
+    const badge = document.createElement('span')
+    badge.className = `history-term ${termMode}`
+    badge.textContent = terminalBadge(termMode)
+    badge.title = `${terminalModeLabel(termMode)} 会话`
     const name = document.createElement('span')
     name.className = 'history-name'
     name.textContent = r.name
@@ -259,14 +308,27 @@ export class HistoryPanel {
       e.stopPropagation()
       void this.deleteItem(r)
     }
-    bar.append(name, del)
-    row.append(bar)
-    if (!r.convId) {
-      const meta = document.createElement('div')
-      meta.className = 'history-meta'
-      meta.textContent = '无对话'
-      row.append(meta)
+    const star = document.createElement('button')
+    star.className = 'history-star'
+    star.textContent = this.favorites.has(r.key) ? '★' : '☆'
+    star.title = this.favorites.has(r.key) ? '取消收藏' : '收藏对话'
+    star.setAttribute('aria-label', star.title)
+    star.onclick = (event) => {
+      event.stopPropagation()
+      const next = toggleGroupKey(this.favorites, r.key)
+      if (!saveLocal('favorites', [...next])) {
+        this.onError?.('收藏保存失败')
+        return
+      }
+      this.favorites = next
+      this.renderList()
     }
+    bar.append(star, badge, name, del)
+    row.append(bar)
+    const meta = document.createElement('div')
+    meta.className = 'history-meta'
+    meta.textContent = [this.isOpen(r) ? '已打开' : '', recentTime(r), r.convId ? '' : '无对话'].filter(Boolean).join(' · ')
+    row.append(meta)
     row.onclick = () => {
       this.onPick(r)
       this.hide()

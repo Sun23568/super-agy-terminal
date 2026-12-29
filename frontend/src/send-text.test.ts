@@ -87,12 +87,13 @@ describe('sendPaneText', () => {
 
     // Echo arriving at t=1320 (> 1000 + T_ECHO from paste, < 1050 + T_ECHO from Enter) is ignored.
     let s = onOutput(target.getStatus(), 1_000 + T_ECHO + 20)
-    expect(s.lastOutput).toBe(1_000)
+    expect(s.lastOutput).toBe(1_000 + SUBMIT_DELAY)
 
     // Real agent output lasting >= MIN_ALERT_RUN followed by T_QUIET notifies when unfocused.
-    s = onOutput(s, 1_000 + MIN_ALERT_RUN)
+    s = onOutput(s, 1_000 + SUBMIT_DELAY + MIN_ALERT_RUN)
     const tick = onTick(s, {
-      now: 1_000 + MIN_ALERT_RUN + T_QUIET,
+      now: 1_000 + SUBMIT_DELAY + MIN_ALERT_RUN + T_QUIET,
+      signal: 'answered',
       mode: 'agy',
       focused: false,
       windowActive: true,
@@ -266,6 +267,34 @@ describe('sendPaneComposerMessage', () => {
     await vi.advanceTimersByTimeAsync(SUBMIT_DELAY)
     await expect(p).resolves.toBe(true)
     expect(events.filter((e) => e.startsWith('paste:'))).toEqual(['paste:"C:\\My Clip\\a.png" --flag'])
+    expect(events[events.length - 1]).toBe('write:"\\r"')
+  })
+
+  test('pastes native Windows paths for PowerShell agy pane without /mnt conversion', async () => {
+    const events: string[] = []
+    const writePane = vi.fn(async (_id: string, data: string) => {
+      events.push(`write:${JSON.stringify(data)}`)
+    })
+    const views = new Map<string, SendTarget>()
+    const { target } = makeFakePane('p1', writePane, events)
+    views.set('p1', target)
+
+    const p = sendPaneComposerMessage(
+      views,
+      writePane,
+      'p1',
+      'agy',
+      '查看图片',
+      [{ winPath: 'C:\\Users\\测试 用户\\clip-1.png', wslPath: '/mnt/c/Users/测试 用户/clip-1.png' }],
+      'powershell',
+    )
+
+    await vi.advanceTimersByTimeAsync(IMAGE_PASTE_GAP + SUBMIT_DELAY)
+    await expect(p).resolves.toBe(true)
+    expect(events.filter((e) => e.startsWith('paste:'))).toEqual([
+      'paste:"C:\\Users\\测试 用户\\clip-1.png"',
+      'paste:查看图片',
+    ])
     expect(events[events.length - 1]).toBe('write:"\\r"')
   })
 })

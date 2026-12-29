@@ -175,8 +175,31 @@ func TestPersistNameSourceAndLegacyDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldRec, ok := sLegacy.Get("c-old")
-	if !ok || oldRec.Name != "superTer" || oldRec.NameSource != "" || oldRec.AutoTitleCount != 0 {
+	if !ok || oldRec.Name != "superTer" || oldRec.NameSource != "" || oldRec.AutoTitleCount != 0 || oldRec.Terminal != "" {
 		t.Fatalf("legacy = %+v ok=%v", oldRec, ok)
+	}
+
+	// PowerShell records persist Terminal="powershell" alongside legacy WSL records.
+	if err := sLegacy.Upsert(Record{
+		Key:      "c-ps",
+		ConvID:   "c-ps",
+		Name:     "PS 会话",
+		Dir:      `D:\我的 项目\demo`,
+		Terminal: "powershell",
+		ClosedAt: tm(12),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sBoth, err := Open(legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	psRec, ok := sBoth.Get("c-ps")
+	if !ok || psRec.Terminal != "powershell" {
+		t.Fatalf("psRec = %+v ok=%v", psRec, ok)
+	}
+	if _, ok := sBoth.Get("c-old"); !ok {
+		t.Fatal("legacy WSL record should remain readable alongside PowerShell records")
 	}
 }
 

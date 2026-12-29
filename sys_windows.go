@@ -84,6 +84,39 @@ func killInWSL(sysRoot, distro, logPath string) error {
 	return err
 }
 
+// killProcessTree terminates a pane's Windows process tree without invoking wsl.exe or PowerShell.
+func killProcessTree(rootPID uint32) error {
+	return pty.TerminateProcessTree(rootPID)
+}
+
+// runNativeAgyUsage runs `<agyExe> usage --json` directly without cmd.exe, wsl.exe, or PowerShell.
+func runNativeAgyUsage(ctx context.Context, agyExe string) ([]byte, error) {
+	agyExe = strings.TrimSpace(agyExe)
+	if agyExe == "" {
+		return nil, errors.New("未找到原生 agy.exe")
+	}
+	cmd := exec.CommandContext(ctx, agyExe, "usage", "--json")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow,
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		if msg != "" {
+			return stdout.Bytes(), fmt.Errorf("%w: %s", err, msg)
+		}
+		return stdout.Bytes(), err
+	}
+	return stdout.Bytes(), nil
+}
+
 // runAgyUsage runs `cmd.exe /d /c "<realAgy>" usage --json` hidden without PowerShell.
 func runAgyUsage(ctx context.Context, cmdExe, realAgy string) ([]byte, error) {
 	realAgy = strings.TrimSpace(realAgy)
@@ -148,6 +181,45 @@ func execTitleCmd(_ context.Context, cmd *exec.Cmd) ([]byte, error) {
 		return stdout.Bytes(), runErr
 	}
 	return stdout.Bytes(), nil
+}
+
+// runNativeAgyTitle runs `<agyExe> --disable-slash-commands --input-format stream-json --output-format stream-json --print-timeout 45s`
+// directly in an isolated neutral workDir without cmd.exe, wsl.exe, or PowerShell.
+func runNativeAgyTitle(ctx context.Context, agyExe, workDir, prompt string) ([]byte, error) {
+	agyExe = strings.TrimSpace(agyExe)
+	if agyExe == "" {
+		return nil, errors.New("未找到原生 agy.exe")
+	}
+	input, err := autotitle.BuildStreamJSONInput(prompt)
+	if err != nil {
+		return nil, err
+	}
+	if workDir != "" {
+		_ = os.MkdirAll(workDir, 0o755)
+	}
+
+	execOnce := func(model string) ([]byte, error) {
+		args := []string{"--disable-slash-commands", "--input-format", "stream-json", "--output-format", "stream-json", "--print-timeout", "45s"}
+		if model != "" {
+			args = append([]string{"--model", model}, args...)
+		}
+		cmd := exec.CommandContext(ctx, agyExe, args...)
+		if workDir != "" {
+			cmd.Dir = workDir
+		}
+		cmd.Stdin = bytes.NewReader(input)
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			HideWindow:    true,
+			CreationFlags: createNoWindow,
+		}
+		return execTitleCmd(ctx, cmd)
+	}
+
+	out, err := execOnce(preferredTitleModel)
+	if ctx.Err() == nil && isModelSelectionError(out, err) {
+		return execOnce("")
+	}
+	return out, err
 }
 
 // runAgyTitle runs hidden `cmd.exe /d /c "<realAgy>" --disable-slash-commands --input-format stream-json --output-format stream-json --print-timeout 45s`

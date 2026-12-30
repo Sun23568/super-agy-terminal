@@ -75,13 +75,12 @@ let preservePrevious = false
 const closing = new Set<string>()
 const closed: SavedPane[] = []
 const tasks = new TaskPanel(main, {
-  action: onAction,
   jump: jumpTo,
-  workspace: showWorkspaceMenu,
+  close: () => onAction('tasks'),
 })
 
 function syncTasks() {
-  tasks.sync(leaves(root).map(id => views.get(id)!), focused, !!zoomed, closed.length > 0)
+  tasks.sync(leaves(root).map(id => views.get(id)!), focused)
 }
 
 function jumpTo(id: string) {
@@ -246,6 +245,10 @@ function renderEmptyHint(): HTMLElement {
     b.onclick = onClick
     return b
   }
+  const workspace = mkBtn('工作区 ▾', false, () => {
+    const rect = workspace.getBoundingClientRect()
+    showWorkspaceMenu(rect.left, rect.bottom + 3)
+  })
   actions.append(
     mkBtn(`新建 ${terminalModeLabel(defaultTerminalMode)} agy (Ctrl+Shift+D)`, true, () => void newPane('row', 'agy')),
     mkBtn(`新建${plainTerminalLabel(defaultTerminalMode)} (Ctrl+Shift+N)`, false, () => void newPane('row', 'plain')),
@@ -254,6 +257,7 @@ function renderEmptyHint(): HTMLElement {
       dirPicker.show('recent', { purpose: 'new', defaultTerminal: defaultTerminalMode, defaultPaneMode: 'agy' })
     }),
     mkBtn('打开历史 (Ctrl+Shift+H)', false, () => history.toggle()),
+    workspace,
   )
 
   const tip = document.createElement('div')
@@ -933,16 +937,27 @@ function showMenu(id: string, x: number, y: number, page: 'main' | 'terminal' | 
     menuItem('查看用量', 'Ctrl+Shift+U', openUsageModal)
     menuSeparator()
     menuItem(zoomed ? '退出专注' : '专注', 'Ctrl+Shift+Enter', toggleZoom)
+    menuItem('任务与工作区', '›', () => showWorkspaceMenu(x, y, back))
     menuItem('改名、颜色与设置', '›', () => showMenu(id, x, y, 'tools'))
     menuItem('关闭窗格', 'Ctrl+Shift+W', () => closePane(id))
   }
   positionMenu(x, y)
 }
 
-function showWorkspaceMenu(anchor: HTMLElement) {
+function showWorkspaceMenu(x: number, y: number, back?: () => void) {
   if (anyModalOpen()) return
   if (history.open) history.hide()
   menu.replaceChildren()
+  if (back) {
+    menuItem('‹ 返回', '', back)
+    menuSeparator()
+    menuItem(tasks.open ? '收起任务列表' : '展开任务列表', 'Ctrl+Shift+B', () => onAction('tasks'))
+    menuItem('下一个待处理任务', 'Ctrl+Shift+J', () => onAction('nextPending'), !tasks.pending.length)
+    menuItem('历史对话', 'Ctrl+Shift+H', () => onAction('history'))
+    menuItem('均分窗格', 'Ctrl+Shift+L', () => onAction('balance'), views.size < 2)
+  }
+  menuItem('撤销关闭', 'Ctrl+Shift+T', () => onAction('undoClose'), !closed.length)
+  menuSeparator()
   const saved = loadWorkspace('saved')
   const previous = loadWorkspace('previous')
   const auto = readLocal('autoRestore') === true
@@ -962,8 +977,7 @@ function showWorkspaceMenu(anchor: HTMLElement) {
     else toast(auto ? '已关闭自动恢复' : '启动时将自动恢复上次工作区', 'info')
     focusPane(focused)
   })
-  const rect = anchor.getBoundingClientRect()
-  positionMenu(rect.left, rect.bottom + 3)
+  positionMenu(x, y)
 }
 
 // ---------- workspace ----------

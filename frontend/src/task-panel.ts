@@ -1,49 +1,22 @@
-import type { Action } from './keys'
 import type { PaneView } from './pane-view'
 import { elapsed, needsAttention, statusLabel } from './status'
 import { terminalBadge } from './terminal-mode'
 
 type TaskActions = {
-  action: (action: Action) => void
   jump: (id: string) => void
-  workspace: (anchor: HTMLElement) => void
+  close: () => void
 }
 
 export class TaskPanel {
-  private bar = document.createElement('nav')
   private panel = document.createElement('aside')
   private search = document.createElement('input')
   private list = document.createElement('div')
-  private toggleButton: HTMLButtonElement
-  private pendingButton: HTMLButtonElement
-  private zoomButton: HTMLButtonElement
-  private balanceButton: HTMLButtonElement
-  private undoButton: HTMLButtonElement
   private panes: PaneView[] = []
   private focused: string | null = null
   private rows = new Map<string, HTMLButtonElement>()
   open = false
 
   constructor(main: HTMLElement, private actions: TaskActions) {
-    this.bar.className = 'task-toolbar'
-    this.bar.setAttribute('aria-label', '终端工具栏')
-    const button = (label: string, hint: string, action: Action | 'workspace') => {
-      const btn = document.createElement('button')
-      btn.textContent = label
-      btn.title = hint
-      btn.onclick = () => action === 'workspace' ? actions.workspace(btn) : actions.action(action)
-      this.bar.append(btn)
-      return btn
-    }
-    this.toggleButton = button('任务', '展开或收起任务列表 (Ctrl+Shift+B)', 'tasks')
-    this.pendingButton = button('待处理', '跳到下一个待处理任务 (Ctrl+Shift+J)', 'nextPending')
-    button('＋ 新建', '选择目录和终端 (Ctrl+Shift+O)', 'openDir')
-    button('历史', '查看历史对话 (Ctrl+Shift+H)', 'history')
-    this.undoButton = button('撤销关闭', '重新打开最近关闭的窗格 (Ctrl+Shift+T)', 'undoClose')
-    this.balanceButton = button('均分', '按可用空间重新排列 (Ctrl+Shift+L)', 'balance')
-    this.zoomButton = button('专注', '切换单窗格显示 (Ctrl+Shift+Enter)', 'zoom')
-    button('工作区 ▾', '保存或恢复工作区', 'workspace')
-
     this.panel.className = 'task-panel hidden'
     this.panel.setAttribute('aria-label', '任务列表')
     this.search.type = 'search'
@@ -60,38 +33,41 @@ export class TaskPanel {
         if (this.focused) actions.jump(this.focused)
       }
     }
+    const close = document.createElement('button')
+    close.textContent = '×'
+    close.title = '收起任务列表 (Ctrl+Shift+B)'
+    close.setAttribute('aria-label', '收起任务列表')
+    close.onclick = actions.close
+    const header = document.createElement('div')
+    header.className = 'task-search'
+    header.append(this.search, close)
     this.list.className = 'task-list'
-    this.panel.append(this.search, this.list)
-    document.body.append(this.bar, this.panel)
+    this.panel.append(header, this.list)
+    document.body.append(this.panel)
     main.setAttribute('aria-label', '终端窗格')
   }
 
   setOpen(open: boolean) {
     this.open = open
-    this.toggleButton.setAttribute('aria-expanded', String(open))
     this.panel.classList.toggle('hidden', !open)
     document.body.classList.toggle('tasks-open', open)
     if (open) this.renderList()
   }
 
+  get pending() {
+    return this.panes.filter(p => needsAttention(p.status.status))
+  }
+
   jumpNext() {
-    const pending = this.panes.filter(p => needsAttention(p.status.status))
+    const pending = this.pending
     if (!pending.length) return
     const index = pending.findIndex(p => p.id === this.focused)
     this.actions.jump(pending[(index + 1) % pending.length].id)
   }
 
-  sync(panes: PaneView[], focused: string | null, zoomed: boolean, undo: boolean) {
+  sync(panes: PaneView[], focused: string | null) {
     this.panes = panes
     this.focused = focused
-    const count = panes.filter(p => needsAttention(p.status.status)).length
-    this.toggleButton.textContent = '任务 ' + panes.length
-    this.pendingButton.textContent = '待处理 ' + count
-    this.pendingButton.disabled = !count
-    this.balanceButton.disabled = panes.length < 2
-    this.zoomButton.textContent = zoomed ? '退出专注' : '专注'
-    this.zoomButton.disabled = !panes.length
-    this.undoButton.disabled = !undo
     if (this.open) this.renderList()
   }
 
